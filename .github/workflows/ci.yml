@@ -2,7 +2,10 @@ name: ci
 
 # After a merge only. The repository is public, so a pull request, an issue or a
 # comment from anyone must trigger nothing; only a push to main, which only
-# collaborators can make, runs the checks, and only on our own runners.
+# collaborators can make, runs the checks. Linux runs on our own runner; the
+# Windows leg runs on GitHub's hosted runners, free for a public repository,
+# since the workstation that hosted bridge-windows boots Linux (owner decision,
+# 2026-11-29, #391).
 on:
   push:
     branches: [main]
@@ -23,14 +26,36 @@ jobs:
         include:
           - os: linux
             runner: [self-hosted, linux, bridge-local]
+            timeout: 30
           - os: windows
-            runner: [self-hosted, windows, bridge-windows]
+            # The image release.yml builds releases on.
+            runner: windows-latest
+            # A hosted runner starts cold; the first build after a lockfile
+            # or toolchain change has no cache to start from.
+            timeout: 60
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Cargo cache
+        # Our own Linux runner keeps its target folder; a hosted runner does
+        # not. Only main writes these entries, because only a push to main
+        # runs this workflow. Each run saves under its commit and restores the
+        # newest entry for the same lockfile and toolchain, or any older one.
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            windows-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            windows-cargo-
       - name: Toolchain
         # The version, components and targets rust-toolchain.toml names.
         run: |
