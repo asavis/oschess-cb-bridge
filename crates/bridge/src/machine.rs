@@ -477,9 +477,8 @@ mod tests {
         };
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, GetThreadInformation, GetThreadPriority, MEMORY_PRIORITY_INFORMATION,
-            MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-            THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
-            ThreadMemoryPriority,
+            MEMORY_PRIORITY_VERY_LOW, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, ThreadMemoryPriority,
         };
 
         #[link(name = "ntdll")]
@@ -495,7 +494,6 @@ mod tests {
         /// `ThreadIoPriority`, whose answer is an `IO_PRIORITY_HINT`.
         const THREAD_IO_PRIORITY: u32 = 22;
         const IO_PRIORITY_VERY_LOW: u32 = 0;
-        const IO_PRIORITY_NORMAL: u32 = 2;
 
         std::thread::spawn(|| {
             // The error of setting `mode` again, 0 when it was set. SAFETY:
@@ -525,7 +523,13 @@ mod tests {
                 assert_eq!(status, 0, "disk priority");
                 hint
             };
-            assert_eq!((memory(), disk()), (MEMORY_PRIORITY_NORMAL, IO_PRIORITY_NORMAL));
+            // A new thread starts at its process's memory and disk priority,
+            // which a CI runner may already have lowered: GitHub's hosted
+            // Windows runner starts a job at low (#393). Leaving background
+            // mode goes back to that priority, so each check of a restored
+            // priority below compares with this start, not with normal.
+            let start = (memory(), disk());
+            assert_ne!(start, (MEMORY_PRIORITY_VERY_LOW, IO_PRIORITY_VERY_LOW), "no room below the start");
             {
                 let _background = at(Priority::Background);
                 assert_eq!(again(THREAD_MODE_BACKGROUND_BEGIN), ERROR_THREAD_MODE_ALREADY_BACKGROUND);
@@ -533,18 +537,18 @@ mod tests {
             }
             assert_eq!(again(THREAD_MODE_BACKGROUND_END), ERROR_THREAD_MODE_NOT_BACKGROUND);
             assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
-            assert_eq!((memory(), disk()), (MEMORY_PRIORITY_NORMAL, IO_PRIORITY_NORMAL));
+            assert_eq!((memory(), disk()), start);
             {
                 let _lowcpu = at(Priority::Lowest);
                 assert_eq!(priority(), THREAD_PRIORITY_LOWEST);
                 assert_eq!(again(THREAD_MODE_BACKGROUND_END), ERROR_THREAD_MODE_NOT_BACKGROUND);
-                assert_eq!((memory(), disk()), (MEMORY_PRIORITY_NORMAL, IO_PRIORITY_NORMAL));
+                assert_eq!((memory(), disk()), start);
                 follow(Priority::Background);
                 assert_eq!(again(THREAD_MODE_BACKGROUND_BEGIN), ERROR_THREAD_MODE_ALREADY_BACKGROUND);
                 follow(Priority::Lowest);
                 assert_eq!(again(THREAD_MODE_BACKGROUND_END), ERROR_THREAD_MODE_NOT_BACKGROUND);
                 assert_eq!(priority(), THREAD_PRIORITY_LOWEST);
-                assert_eq!((memory(), disk()), (MEMORY_PRIORITY_NORMAL, IO_PRIORITY_NORMAL));
+                assert_eq!((memory(), disk()), start);
                 follow(Priority::BelowNormal);
                 assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
             }
@@ -559,7 +563,7 @@ mod tests {
                 assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
-            assert_eq!((memory(), disk()), (MEMORY_PRIORITY_NORMAL, IO_PRIORITY_NORMAL));
+            assert_eq!((memory(), disk()), start);
         })
         .join()
         .unwrap();
