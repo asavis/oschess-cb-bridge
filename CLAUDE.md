@@ -82,15 +82,17 @@
 This repository is public, so anyone can open a pull request, and nobody else
 may trigger tests or builds. The check workflow,
 `.github/workflows/ci.yml`, runs after a merge: on a push to `main`, which only
-collaborators can make, and only on our own runners (`bridge-local` for Linux,
-`bridge-windows` for Windows). `.github/workflows/stress.yml` runs
+collaborators can make. Its Linux leg runs on our own runner (`bridge-local`).
+Its Windows leg runs on GitHub's hosted Windows runners, which are free for a
+public repository, since the workstation that hosted `bridge-windows` moved to
+Linux (owner decision on #391, 2026-11-29). `.github/workflows/stress.yml` runs
 `scripts/stress.py` at night on `bridge-local`, on a schedule, and only when
 `main` has moved past the last commit a night covered (#235); a collaborator can also start it by hand on `main`. Never add a
 workflow, trigger or job
-that a pull request, an issue, a comment or a fork can start, and never route a
-job to GitHub's hosted runners. The one exception (#23) is
-`.github/workflows/release.yml`: it runs only on a collaborator dispatch on
-`main`, on GitHub's hosted Windows runners, where SignPath would need every
+that a pull request, an issue, a comment or a fork can start. Linux jobs stay
+on our own runner. Windows jobs run on GitHub's hosted Windows runners: the
+`ci.yml` leg above, and `.github/workflows/release.yml` (#23), which runs only
+on a collaborator dispatch on `main`, where SignPath would need every
 job before a signing request to run if signing were switched on
 ([docs/release.md](docs/release.md)). Before a merge, every check runs on our
 own hosts, started by us: by the author before every push and by the reviewer
