@@ -7,10 +7,10 @@ name: release
 # SHA-256, and a DRAFT release that the owner checks and publishes
 # (docs/release.md).
 #
-# The one exception to our own-runners rule (owner decision on #23,
-# 2026-09-24): SignPath requires every job before a signing request to run on
-# GitHub's hosted runners. Only collaborators can dispatch it on main;
-# no pull request, issue, comment or fork can start it.
+# GitHub's hosted Windows runners, where CLAUDE.md puts every Windows job
+# (owner decisions on #23, 2026-09-24, and #391, 2026-11-29): SignPath requires
+# every job before a signing request to run there. Only collaborators can
+# dispatch it on main; no pull request, issue, comment or fork can start it.
 on:
   workflow_dispatch:
 

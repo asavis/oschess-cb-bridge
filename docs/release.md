@@ -14,9 +14,9 @@ owner's order.
 | `latest.json`, `oschess-bridge-setup.exe.sig` | What installed apps read to update themselves; made only while the updater secret is set (see [The updater key](#the-updater-key)). |
 | `oschess-bridge.msix` | The Microsoft Store package, unsigned, for Partner Center; attached only while the Store identity is set (see [Microsoft Store](#microsoft-store)). |
 
-The workflow runs on GitHub's hosted Windows runners, the one exception to the
-own-runners rule in [CLAUDE.md](../CLAUDE.md), because SignPath would need every
-job before a signing request to run there if signing were switched on. Only a collaborator dispatch on
+The workflow runs on GitHub's hosted Windows runners, where
+[CLAUDE.md](../CLAUDE.md) puts every Windows job, and where SignPath would need
+every job before a signing request to run if signing were switched on. Only a collaborator dispatch on
 `main` starts it. Its jobs, in order:
 
 1. **build**: checks that the dispatch selected `main`, that its source commit
