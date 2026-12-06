@@ -157,9 +157,12 @@ cause with its reproduction, or the instrumentation that will name it.
   `crates/app/notices/<name>-<version>/`, fetched from the commit its
   `.cargo_vcs_info.json` names. A toolchain bump renews
   `crates/app/notices/rust-<channel>/` from the new toolchain: its
-  `share/doc/rust/COPYRIGHT-library.html` and `licenses/`, and a folder of
-  texts for each crate from crates.io whose rlib
-  `lib/rustlib/x86_64-pc-windows-msvc/lib` holds and the executable links.
+  `share/doc/rust/COPYRIGHT-library.html` and `licenses/`; under `library/`,
+  the licence files that rust-lang/rust's `library/` holds at the new tag for
+  `compiler-builtins` (and its `libm`), `portable-simd`'s `core_simd` and
+  `stdarch`'s `core_arch`; and under `crates/`, a folder of texts for each
+  crate from crates.io whose rlib `lib/rustlib/x86_64-pc-windows-msvc/lib`
+  holds and the executable links.
 
 ## API contract
 

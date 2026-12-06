@@ -16,9 +16,11 @@
 //! the commit its `.cargo_vcs_info.json` names. `notices/rust-<channel>/`
 //! holds the standard library's, for the toolchain `rust-toolchain.toml`
 //! pins: the files of its own notice, from the toolchain's
-//! `share/doc/rust/COPYRIGHT-library.html` and `licenses/`, and a folder per
-//! crate from crates.io that the library links for `TARGET`, as the rlibs
-//! under `lib/rustlib/<TARGET>/lib` name them.
+//! `share/doc/rust/COPYRIGHT-library.html` and `licenses/`; under `library/`,
+//! the licence files of rust-lang/rust's `library/` at that tag for the code
+//! it compiles into a program; and under `crates/`, a folder per crate from
+//! crates.io that the library links for `TARGET`, as the rlibs under
+//! `lib/rustlib/<TARGET>/lib` name them.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -33,6 +35,8 @@ const TARGET: &str = "x86_64-pc-windows-msvc";
 const NOTICES: &str = "ui/third-party-notices.txt";
 /// Texts a crate's published archive lacks, under the app's crate.
 const EXTRA: &str = "notices";
+/// The feature the Tauri CLI turns on when it builds the release.
+const RELEASE_FEATURES: [&str; 2] = ["--features", "tauri/custom-protocol"];
 /// The only source a crate of the build may come from.
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// The width of the rules between parts and texts.
@@ -95,39 +99,46 @@ fn cargo(args: &[&str]) -> Vec<u8> {
 }
 
 fn metadata() -> Value {
-    let out = cargo(&["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET]);
+    let args = ["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET];
+    let out = cargo(&[&args[..], &RELEASE_FEATURES[..]].concat());
     serde_json::from_slice(&out).expect("cargo metadata prints JSON")
 }
 
-/// The (name, version) of every package compiled into the app's executable
-/// as the release builds it: `app` and its normal dependencies for `TARGET`,
-/// with the feature the Tauri CLI turns on. `no-proc-macro` leaves out the
+/// The (name, version) of every crate from crates.io compiled into the app's
+/// executable as the release builds it: `app` and its normal dependencies for
+/// `TARGET`, with `RELEASE_FEATURES`. `no-proc-macro` leaves out the
 /// procedural macros and what they depend on, which run only in the build, as
 /// build scripts do; Cargo's unit graph for that build has the same set.
-fn compiled() -> HashSet<(String, String)> {
-    let out = cargo(&[
-        "tree",
-        "--locked",
-        "-p",
-        "app",
-        "-e",
-        "normal,no-proc-macro",
-        "--target",
-        TARGET,
-        "--features",
-        "tauri/custom-protocol",
-        "--prefix",
-        "none",
-        "--format",
-        "{p}",
-    ]);
-    let out = String::from_utf8(out).expect("cargo tree prints UTF-8");
-    let package = |line: &str| {
-        let mut words = line.split_whitespace();
-        let (name, version) = (words.next()?, words.next()?.strip_prefix('v')?);
-        Some((name.to_string(), version.to_string()))
-    };
-    out.lines().filter_map(package).collect()
+fn compiled(workspace: &str) -> HashSet<(String, String)> {
+    let args = ["tree", "--locked", "-p", "app", "-e", "normal,no-proc-macro", "--target", TARGET];
+    let format = ["--prefix", "none", "--format", "{p}"];
+    let out = cargo(&[&args[..], &RELEASE_FEATURES[..], &format[..]].concat());
+    from_crates_io(&String::from_utf8(out).expect("cargo tree prints UTF-8"), workspace)
+}
+
+/// The packages from crates.io in `cargo tree`'s lines. It prints one as
+/// `name vX`, and one of the workspace with its folder after it, both with
+/// ` (*)` when repeated. Any other source fails: its notice would need a
+/// source of its own.
+fn from_crates_io(tree: &str, workspace: &str) -> HashSet<(String, String)> {
+    let mut found = HashSet::new();
+    for line in tree.lines() {
+        let line = line.trim_end().trim_end_matches(" (*)");
+        let mut words = line.splitn(3, ' ');
+        let (Some(name), Some(version)) = (words.next(), words.next()) else { continue };
+        let version = version.strip_prefix('v').unwrap_or_else(|| panic!("cargo tree printed {line:?}"));
+        match words.next() {
+            None => {
+                found.insert((name.to_string(), version.to_string()));
+            }
+            Some(source) => {
+                let folder = source.trim_start_matches('(').trim_end_matches(')');
+                let ours = Path::new(folder).starts_with(workspace);
+                assert!(ours, "{name} {version} comes from {source}, not crates.io or the workspace");
+            }
+        }
+    }
+    found
 }
 
 fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -142,18 +153,16 @@ fn name_and_version(package: &Value) -> (String, String) {
     (str_of(package, "name").to_string(), str_of(package, "version").to_string())
 }
 
-/// The packages outside the workspace that are compiled into the app's
-/// executable ([`compiled`]), in name and version order.
+/// The packages from crates.io compiled into the app's executable
+/// ([`compiled`]), in name and version order.
 fn linked(meta: &Value) -> Vec<&Value> {
-    let members: HashSet<&str> = items(&meta["workspace_members"]).iter().filter_map(Value::as_str).collect();
-    let (ours, theirs): (Vec<&Value>, Vec<&Value>) =
-        items(&meta["packages"]).iter().partition(|p| members.contains(str_of(p, "id")));
-    let mut wanted = compiled();
-    for package in ours {
-        wanted.remove(&name_and_version(package));
-    }
-    let mut linked: Vec<&Value> = theirs.into_iter().filter(|p| wanted.remove(&name_and_version(p))).collect();
-    assert!(wanted.is_empty(), "cargo tree names packages cargo metadata does not: {wanted:?}");
+    let mut wanted = compiled(str_of(meta, "workspace_root"));
+    let mut linked: Vec<&Value> = items(&meta["packages"])
+        .iter()
+        .filter(|p| p["source"].as_str() == Some(CRATES_IO))
+        .filter(|p| wanted.remove(&name_and_version(p)))
+        .collect();
+    assert!(wanted.is_empty(), "cargo tree names packages from crates.io that cargo metadata does not: {wanted:?}");
     linked.sort_by_key(|p| name_and_version(p));
     linked
 }
@@ -230,13 +239,14 @@ fn crate_texts(dir: &Path, license_file: Option<&str>, extra: Option<&Path>) -> 
     texts
 }
 
-/// The Rust standard library's own texts, from the files directly in `dir`,
-/// and the crates from crates.io it links, one folder of `dir` each, named
-/// `<name>-<version>`.
+/// The Rust standard library's own texts, every file of `dir` outside
+/// `crates/`, and the crates from crates.io it links, one folder of
+/// `dir/crates` each, named `<name>-<version>`.
 fn standard_library(dir: &Path) -> (Vec<(String, String)>, Vec<Crate>) {
-    let own = texts_in(dir, |path| !path.contains('/'));
+    let own = texts_in(dir, |path| !path.starts_with("crates/"));
     let mut crates = Vec::new();
-    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+    let from_crates_io = dir.join("crates");
+    for entry in fs::read_dir(&from_crates_io).unwrap_or_else(|e| panic!("{}: {e}", from_crates_io.display())) {
         let entry = entry.expect("a directory entry");
         if !entry.file_type().expect("a file type").is_dir() {
             continue;
@@ -263,8 +273,7 @@ fn crates(meta: &Value, rust: &str) -> (Vec<Crate>, Vec<String>) {
         .collect();
     let mut crates = Vec::new();
     for package in linked(meta) {
-        let (name, version) = (str_of(package, "name").to_string(), str_of(package, "version").to_string());
-        assert_eq!(package["source"].as_str(), Some(CRATES_IO), "{name} {version} does not come from crates.io");
+        let (name, version) = name_and_version(package);
         let dir = Path::new(str_of(package, "manifest_path")).parent().expect("the crate's folder");
         let folder = format!("{name}-{version}");
         let own = unused.remove(&folder).then(|| extra.join(&folder));
@@ -328,7 +337,10 @@ fn render(crates: &[Crate], channel: &str, rust: &[(String, String)], rust_crate
     heading(&mut out, &format!("The Rust standard library (Rust {channel})"));
     out.push_str("\nBuilt into every Rust program. Its own notice, COPYRIGHT-library.txt, names\n");
     out.push_str("the licence of each part; the Unicode tables of library/core/src/unicode\n");
-    out.push_str("are under Unicode-3.0.\n    Licence: Apache-2.0 OR MIT\n");
+    out.push_str("are under Unicode-3.0. The texts under library/ come with the parts it\n");
+    out.push_str("compiles into a program: compiler_builtins, with code ported from LLVM's\n");
+    out.push_str("compiler-rt (MIT AND Apache-2.0 WITH LLVM-exception), its libm (MIT), and\n");
+    out.push_str("core's simd and arch modules.\n    Licence: Apache-2.0 OR MIT\n");
     out.push_str(&format!("    Source: https://github.com/rust-lang/rust/tree/{channel}/library\n"));
     out.push_str(&format!("    Texts: {}\n", texts.refer(rust)));
     out.push_str(&format!("\nFor {TARGET} it links these crates from crates.io:\n"));
@@ -368,7 +380,7 @@ fn the_notices_cover_every_crate_the_windows_app_links() {
     let rust_dir = app_dir().join(EXTRA).join(&rust);
     assert!(
         rust_dir.is_dir(),
-        "the toolchain is {channel}: add crates/app/{EXTRA}/{rust}/ from its share/doc/rust/COPYRIGHT-library.html"
+        "the toolchain is {channel}: add crates/app/{EXTRA}/{rust}/ as CLAUDE.md (\"Code\") says"
     );
     let (rust_texts, rust_crates) = standard_library(&rust_dir);
     assert!(!rust_texts.is_empty(), "crates/app/{EXTRA}/{rust}/ holds no text of the standard library's own");
@@ -425,6 +437,20 @@ fn a_crate_gives_every_licence_file_at_any_depth_and_never_a_blank_one() {
     assert_eq!(with_extra, [pair("LICENSE-UNICODE", "Unicode"), pair("READ", "upstream")]);
     let want = [pair("LICENSE", "See LICENSES/."), pair("LICENSES/BSD-3-Clause.txt", "BSD text")];
     assert_eq!(reused, [&want[..], &[pair("LICENSES/MIT.txt", "MIT text")]].concat());
+}
+
+#[test]
+fn the_tree_keeps_crates_from_crates_io_apart_from_the_workspace_s() {
+    let tree = "app v1.4.0 (/w/crates/app)\nbase64 v0.22.1\nbase64 v0.22.1 (/w/crates/base64)\n\
+                serde v1.0.0\nserde v1.0.0 (*)\nbridge v0.1.0 (/w/crates/bridge) (*)\n\n";
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(from_crates_io(tree, "/w"), HashSet::from([pair("base64", "0.22.1"), pair("serde", "1.0.0")]));
+}
+
+#[test]
+#[should_panic(expected = "not crates.io or the workspace")]
+fn a_crate_from_another_source_fails() {
+    from_crates_io("app v1.4.0 (/w/crates/app)\nfoo v1.0.0 (https://github.com/x/foo#abc123)\n", "/w");
 }
 
 #[test]
