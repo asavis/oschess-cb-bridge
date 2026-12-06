@@ -2,9 +2,10 @@
 //!
 //! `ui/third-party-notices.txt` goes into the executable with the rest of
 //! `ui/`, so the installer, the bare executable and the Store package all
-//! carry it. This test builds its text from `cargo metadata` for the app's
-//! Windows target and fails while the committed file differs: a change to
-//! `Cargo.lock` that adds, removes or bumps a crate of that build needs
+//! carry it. This test builds its text from `cargo tree` and `cargo metadata`
+//! for the app's Windows release build, and fails while the committed file
+//! differs: a change to `Cargo.lock` that adds, removes or bumps a crate of
+//! that build needs
 //!
 //! ```text
 //! UPDATE_NOTICES=1 python3 scripts/target_slot.py cargo test -p app --test notices
@@ -17,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
@@ -44,9 +45,13 @@ Its Windows app is built with the third-party software listed here, under the
 licences given with each. This file is generated from the app's Cargo.lock by
 crates/app/tests/notices.rs.
 
-Each crate names its source on crates.io, the exact code built into the app,
-and the numbers of its licence texts. A text that several crates share is
-printed once, under its number, in the last part.";
+The crates are those compiled into the executable as its release builds it.
+Build scripts and procedural macros run only while it is built, so neither
+they nor their own dependencies are in it. Each crate names its source on
+crates.io, the exact code built into the app, and the numbers of its licence
+texts: every licence, notice and copyright file its published archive holds,
+at any depth. A text that several crates share is printed once, under its
+number, in the last part.";
 
 const INSTALLER: &str = "\
 oschess-bridge-setup.exe is made with NSIS, https://nsis.sourceforge.io, under
@@ -68,15 +73,52 @@ struct Crate {
     texts: Vec<(String, String)>,
 }
 
-fn metadata() -> Value {
-    let manifest = app_dir().join("../../Cargo.toml");
+/// What `cargo <args> --manifest-path <the workspace's>` prints.
+fn cargo(args: &[&str]) -> Vec<u8> {
     let output = Command::new(env!("CARGO"))
-        .args(["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET, "--manifest-path"])
-        .arg(&manifest)
+        .args(args)
+        .arg("--manifest-path")
+        .arg(app_dir().join("../../Cargo.toml"))
         .output()
         .expect("cargo runs");
-    assert!(output.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&output.stderr));
-    serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON")
+    assert!(output.status.success(), "cargo {} failed: {}", args[0], String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+fn metadata() -> Value {
+    let out = cargo(&["metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET]);
+    serde_json::from_slice(&out).expect("cargo metadata prints JSON")
+}
+
+/// The (name, version) of every package compiled into the app's executable
+/// as the release builds it: `app` and its normal dependencies for `TARGET`,
+/// with the feature the Tauri CLI turns on. `no-proc-macro` leaves out the
+/// procedural macros and what they depend on, which run only in the build, as
+/// build scripts do; Cargo's unit graph for that build has the same set.
+fn compiled() -> HashSet<(String, String)> {
+    let out = cargo(&[
+        "tree",
+        "--locked",
+        "-p",
+        "app",
+        "-e",
+        "normal,no-proc-macro",
+        "--target",
+        TARGET,
+        "--features",
+        "tauri/custom-protocol",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ]);
+    let out = String::from_utf8(out).expect("cargo tree prints UTF-8");
+    let package = |line: &str| {
+        let mut words = line.split_whitespace();
+        let (name, version) = (words.next()?, words.next()?.strip_prefix('v')?);
+        Some((name.to_string(), version.to_string()))
+    };
+    out.lines().filter_map(package).collect()
 }
 
 fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -87,28 +129,23 @@ fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// Every package outside the workspace that `app` reaches through normal
-/// dependencies, the ones its executable links; build and dev dependencies
-/// are not in it. In name and version order.
+fn name_and_version(package: &Value) -> (String, String) {
+    (str_of(package, "name").to_string(), str_of(package, "version").to_string())
+}
+
+/// The packages outside the workspace that are compiled into the app's
+/// executable ([`compiled`]), in name and version order.
 fn linked(meta: &Value) -> Vec<&Value> {
     let members: HashSet<&str> = items(&meta["workspace_members"]).iter().filter_map(Value::as_str).collect();
-    let packages: HashMap<&str, &Value> = items(&meta["packages"]).iter().map(|p| (str_of(p, "id"), p)).collect();
-    let nodes: HashMap<&str, &Value> = items(&meta["resolve"]["nodes"]).iter().map(|n| (str_of(n, "id"), n)).collect();
-    let app = *members.iter().find(|id| str_of(packages[*id], "name") == "app").expect("the app package");
-    let (mut seen, mut stack) = (HashSet::new(), vec![app]);
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        for dep in items(&nodes[id]["deps"]) {
-            if items(&dep["dep_kinds"]).iter().any(|kind| kind["kind"].is_null()) {
-                stack.push(str_of(dep, "pkg"));
-            }
-        }
+    let (ours, theirs): (Vec<&Value>, Vec<&Value>) =
+        items(&meta["packages"]).iter().partition(|p| members.contains(str_of(p, "id")));
+    let mut wanted = compiled();
+    for package in ours {
+        wanted.remove(&name_and_version(package));
     }
-    let mut linked: Vec<&Value> = seen.into_iter().filter(|id| !members.contains(id)).map(|id| packages[id]).collect();
-    let key = |p: &Value| (str_of(p, "name").to_string(), str_of(p, "version").to_string());
-    linked.sort_by_key(|p| key(p));
+    let mut linked: Vec<&Value> = theirs.into_iter().filter(|p| wanted.remove(&name_and_version(p))).collect();
+    assert!(wanted.is_empty(), "cargo tree names packages cargo metadata does not: {wanted:?}");
+    linked.sort_by_key(|p| name_and_version(p));
     linked
 }
 
@@ -127,22 +164,53 @@ fn normalise(raw: &[u8], what: &Path) -> String {
     lines.join("\n").trim_matches('\n').to_string()
 }
 
-/// The licence files directly in `dir`, by name, as (file name, text).
+/// The files under `dir`, at any depth, whose name `wanted` accepts, as
+/// (path from `dir` with `/` between folders, text), in path order. A file
+/// with no text once normalised is left out.
 fn texts_in(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<(String, String)> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.is_file() && path.file_name().and_then(|n| n.to_str()).is_some_and(&wanted))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|path| {
-            let text = normalise(&fs::read(&path).expect("a readable licence file"), &path);
-            (path.file_name().unwrap().to_string_lossy().into_owned(), text)
-        })
-        .filter(|(_, text)| !text.is_empty())
-        .collect()
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap_or_else(|e| panic!("{}: {e}", folder.display())) {
+            let entry = entry.expect("a directory entry");
+            let (path, kind) = (entry.path(), entry.file_type().expect("a file type"));
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() && entry.file_name().to_str().is_some_and(&wanted) {
+                let text = normalise(&fs::read(&path).expect("a readable licence file"), &path);
+                if !text.is_empty() {
+                    let relative = path.strip_prefix(dir).expect("a path under the folder");
+                    let parts: Vec<String> =
+                        relative.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                    found.push((parts.join("/"), text));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A crate's licence texts: every licence, notice or copyright file in its
+/// folder `dir` at any depth, then its declared `license_file` when that is
+/// none of them, then every file of `extra`, if given. Blank files give none.
+fn crate_texts(dir: &Path, license_file: Option<&str>, extra: Option<&Path>) -> Vec<(String, String)> {
+    let mut texts = texts_in(dir, is_licence);
+    if let Some(file) = license_file {
+        let named = file.replace('\\', "/");
+        let named = named.trim_start_matches("./").to_string();
+        if !texts.iter().any(|(have, _)| *have == named) {
+            let path = dir.join(file);
+            let text = normalise(&fs::read(&path).expect("the license_file"), &path);
+            if !text.is_empty() {
+                texts.push((named, text));
+            }
+        }
+    }
+    if let Some(extra) = extra {
+        texts.extend(texts_in(extra, |_| true));
+    }
+    texts
 }
 
 /// The crates the app links with their texts, and the folders of `EXTRA`
@@ -158,19 +226,10 @@ fn crates(meta: &Value) -> (Vec<Crate>, Vec<String>) {
     for package in linked(meta) {
         let (name, version) = (str_of(package, "name").to_string(), str_of(package, "version").to_string());
         assert_eq!(package["source"].as_str(), Some(CRATES_IO), "{name} {version} does not come from crates.io");
-        let dir = Path::new(str_of(package, "manifest_path")).parent().expect("the crate's folder").to_path_buf();
-        let mut texts = texts_in(&dir, is_licence);
-        if let Some(file) = package["license_file"].as_str() {
-            let path = dir.join(file);
-            let named = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !texts.iter().any(|(have, _)| *have == named) {
-                texts.push((named, normalise(&fs::read(&path).expect("the license_file"), &path)));
-            }
-        }
+        let dir = Path::new(str_of(package, "manifest_path")).parent().expect("the crate's folder");
         let folder = format!("{name}-{version}");
-        if unused.remove(&folder) {
-            texts.extend(texts_in(&extra.join(&folder), |_| true));
-        }
+        let own = unused.remove(&folder).then(|| extra.join(&folder));
+        let texts = crate_texts(dir, package["license_file"].as_str(), own.as_deref());
         assert!(!texts.is_empty(), "{name} {version} has no licence text: add it under crates/app/{EXTRA}/{folder}/");
         let licence = package["license"].as_str().map(str::to_string);
         let repository = package["repository"].as_str().map(str::to_string);
@@ -274,6 +333,28 @@ fn the_notices_cover_every_crate_the_windows_app_links() {
          UPDATE_NOTICES=1 python3 scripts/target_slot.py cargo test -p app --test notices",
         first_difference(&committed, &expected)
     );
+}
+
+#[test]
+fn a_crate_gives_every_licence_file_at_any_depth_and_never_a_blank_one() {
+    let dir = std::env::temp_dir().join(format!("oschess-notices-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/tables")).unwrap();
+    fs::create_dir_all(dir.join("extra")).unwrap();
+    fs::write(dir.join("LICENSE-MIT"), "MIT\r\n").unwrap();
+    fs::write(dir.join("src/tables/LICENSE-UNICODE"), "Unicode").unwrap();
+    fs::write(dir.join("src/lib.rs"), "// LICENSE").unwrap();
+    fs::write(dir.join("NOTICE"), "\n \n").unwrap();
+    fs::write(dir.join("TERMS"), "\u{feff} \r\n").unwrap();
+    fs::write(dir.join("extra/READ"), "upstream").unwrap();
+    let texts = crate_texts(&dir, Some("TERMS"), None);
+    let blank_only = crate_texts(&dir.join("extra"), Some("../TERMS"), None);
+    let with_extra = crate_texts(&dir.join("src/tables"), None, Some(&dir.join("extra")));
+    fs::remove_dir_all(&dir).unwrap();
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(texts, [pair("LICENSE-MIT", "MIT"), pair("src/tables/LICENSE-UNICODE", "Unicode")]);
+    assert!(blank_only.is_empty(), "{blank_only:?}");
+    assert_eq!(with_extra, [pair("LICENSE-UNICODE", "Unicode"), pair("READ", "upstream")]);
 }
 
 #[test]
