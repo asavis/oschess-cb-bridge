@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -109,18 +109,33 @@ fn metadata() -> Value {
 /// `TARGET`, with `RELEASE_FEATURES`. `no-proc-macro` leaves out the
 /// procedural macros and what they depend on, which run only in the build, as
 /// build scripts do; Cargo's unit graph for that build has the same set.
-fn compiled(workspace: &str) -> HashSet<(String, String)> {
+fn compiled(members: &HashSet<Member>) -> HashSet<(String, String)> {
     let args = ["tree", "--locked", "-p", "app", "-e", "normal,no-proc-macro", "--target", TARGET];
     let format = ["--prefix", "none", "--format", "{p}"];
     let out = cargo(&[&args[..], &RELEASE_FEATURES[..], &format[..]].concat());
-    from_crates_io(&String::from_utf8(out).expect("cargo tree prints UTF-8"), workspace)
+    from_crates_io(&String::from_utf8(out).expect("cargo tree prints UTF-8"), members)
+}
+
+/// A crate of the bridge's own: name, version and folder.
+type Member = (String, String, PathBuf);
+
+/// The workspace's members, as `cargo metadata` names them.
+fn members(meta: &Value) -> HashSet<Member> {
+    let ids: HashSet<&str> = items(&meta["workspace_members"]).iter().filter_map(Value::as_str).collect();
+    let member = |package: &Value| {
+        let (name, version) = name_and_version(package);
+        let folder = Path::new(str_of(package, "manifest_path")).parent().expect("the crate's folder");
+        (name, version, folder.to_path_buf())
+    };
+    items(&meta["packages"]).iter().filter(|p| ids.contains(str_of(p, "id"))).map(member).collect()
 }
 
 /// The packages from crates.io in `cargo tree`'s lines. It prints one as
-/// `name vX`, and one of the workspace with its folder after it, both with
-/// ` (*)` when repeated. Any other source fails: its notice would need a
-/// source of its own.
-fn from_crates_io(tree: &str, workspace: &str) -> HashSet<(String, String)> {
+/// `name vX`, and any other with its source after it, both with ` (*)` when
+/// repeated. A member of the workspace, matched by name, version and folder,
+/// is the bridge's own. Any other source fails, a path inside the repository
+/// included: its notice would need a source of its own.
+fn from_crates_io(tree: &str, members: &HashSet<Member>) -> HashSet<(String, String)> {
     let mut found = HashSet::new();
     for line in tree.lines() {
         let line = line.trim_end().trim_end_matches(" (*)");
@@ -132,9 +147,9 @@ fn from_crates_io(tree: &str, workspace: &str) -> HashSet<(String, String)> {
                 found.insert((name.to_string(), version.to_string()));
             }
             Some(source) => {
-                let folder = source.trim_start_matches('(').trim_end_matches(')');
-                let ours = Path::new(folder).starts_with(workspace);
-                assert!(ours, "{name} {version} comes from {source}, not crates.io or the workspace");
+                let folder = source.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(source);
+                let member = (name.to_string(), version.to_string(), PathBuf::from(folder));
+                assert!(members.contains(&member), "{name} {version} comes from {source}: not crates.io, not a member");
             }
         }
     }
@@ -156,7 +171,7 @@ fn name_and_version(package: &Value) -> (String, String) {
 /// The packages from crates.io compiled into the app's executable
 /// ([`compiled`]), in name and version order.
 fn linked(meta: &Value) -> Vec<&Value> {
-    let mut wanted = compiled(str_of(meta, "workspace_root"));
+    let mut wanted = compiled(&members(meta));
     let mut linked: Vec<&Value> = items(&meta["packages"])
         .iter()
         .filter(|p| p["source"].as_str() == Some(CRATES_IO))
@@ -439,18 +454,29 @@ fn a_crate_gives_every_licence_file_at_any_depth_and_never_a_blank_one() {
     assert_eq!(reused, [&want[..], &[pair("LICENSES/MIT.txt", "MIT text")]].concat());
 }
 
+fn workspace() -> HashSet<Member> {
+    let member = |name: &str, version: &str| (name.to_string(), version.to_string(), Path::new("/w/crates").join(name));
+    HashSet::from([member("app", "1.4.0"), member("base64", "0.22.1"), member("bridge", "0.1.0")])
+}
+
 #[test]
 fn the_tree_keeps_crates_from_crates_io_apart_from_the_workspace_s() {
     let tree = "app v1.4.0 (/w/crates/app)\nbase64 v0.22.1\nbase64 v0.22.1 (/w/crates/base64)\n\
                 serde v1.0.0\nserde v1.0.0 (*)\nbridge v0.1.0 (/w/crates/bridge) (*)\n\n";
     let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-    assert_eq!(from_crates_io(tree, "/w"), HashSet::from([pair("base64", "0.22.1"), pair("serde", "1.0.0")]));
+    assert_eq!(from_crates_io(tree, &workspace()), HashSet::from([pair("base64", "0.22.1"), pair("serde", "1.0.0")]));
 }
 
 #[test]
-#[should_panic(expected = "not crates.io or the workspace")]
-fn a_crate_from_another_source_fails() {
-    from_crates_io("app v1.4.0 (/w/crates/app)\nfoo v1.0.0 (https://github.com/x/foo#abc123)\n", "/w");
+#[should_panic(expected = "not crates.io, not a member")]
+fn a_crate_from_git_fails() {
+    from_crates_io("app v1.4.0 (/w/crates/app)\nfoo v1.0.0 (https://github.com/x/foo#abc123)\n", &workspace());
+}
+
+#[test]
+#[should_panic(expected = "not crates.io, not a member")]
+fn a_path_crate_inside_the_repository_that_is_no_member_fails() {
+    from_crates_io("app v1.4.0 (/w/crates/app)\nexternal v0.1.0 (/w/vendor/external)\n", &workspace());
 }
 
 #[test]
