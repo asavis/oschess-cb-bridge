@@ -186,6 +186,10 @@
   "settings.port.error": "A port is a number from 1024 to 65535.",
   "settings.error": "That did not work: {message}",
   "settings.footer": "oschess bridge — open-source software (AGPL-3.0)",
+  "settings.licences.open": "Third-party licences",
+  "settings.licences.title": "Third-party licences",
+  "settings.licences.hint": "The free software the bridge is built with, and the licences it comes under.",
+  "settings.licences.failed": "The licences could not be read.",
 
   "wizard.title": "Let's set up the bridge",
   "wizard.subtitle": "Three steps. Everything found is already chosen, so «Next» is usually all it takes. You can change it all later in the settings.",

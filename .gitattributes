@@ -1,3 +1,8 @@
 # Tests read these files with include_str! and parse their lines, so a
 # Windows checkout must not turn their line ends into CRLF.
 *.md text eol=lf
+# The third-party notices: the generated file is compared whole by
+# crates/app/tests/notices.rs, and the texts under crates/app/notices are kept
+# byte for byte as fetched (#395).
+crates/app/ui/third-party-notices.txt text eol=lf
+crates/app/notices/** -text

@@ -1,0 +1,29 @@
+In-tree files of the Rust Standard Library 1.98.1, from the toolchain's
+share/doc/rust/COPYRIGHT-library.html:
+
+File/Directory: .
+License: Apache-2.0 OR MIT
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/core/src/unicode
+License: Unicode-3.0
+Copyright: 1991-2024 Unicode, Inc
+
+File/Directory: library/core/src/unicode/mod.rs
+License: Apache-2.0 OR MIT
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/backtrace
+License: Apache-2.0 OR MIT
+Copyright: 2014 Alex Crichton
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/std/src/sync/mpmc
+License: Apache-2.0 OR MIT
+Copyright: 2019 The Crossbeam Project Developers
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/std/src/sys/sync/mutex/fuchsia.rs
+License: BSD-2-Clause AND (Apache-2.0 OR MIT)
+Copyright: 2016 The Fuchsia Authors
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)

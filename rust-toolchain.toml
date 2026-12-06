@@ -2,7 +2,8 @@
 # it is a pull request of its own, which also fixes the lints the new version
 # brings and moves `rust-version` in Cargo.toml to the same version: nothing
 # builds with an older compiler, so the declared minimum is this channel. CI
-# fails when the two differ.
+# fails when the two differ. It also renews the standard library's notices in
+# crates/app/notices/rust-<channel>/ (CLAUDE.md, "Code").
 #
 # The targets: x86_64-pc-windows-msvc, the Windows app's, and
 # x86_64-pc-windows-gnu, for which scripts/clippy-windows.sh checks the

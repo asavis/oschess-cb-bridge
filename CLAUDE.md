@@ -148,6 +148,21 @@ cause with its reproduction, or the instrumentation that will name it.
   indexing on file-derived values, bounded allocation.
 - Findings about the format that differ from the published description go in
   [docs/format-notes.md](docs/format-notes.md) with the evidence counts.
+- The Windows app carries the licence notices of every crate it links in
+  `crates/app/ui/third-party-notices.txt`, which `crates/app/tests/notices.rs`
+  builds from `Cargo.lock` (#395). After a change to `Cargo.lock`, write it
+  with `UPDATE_NOTICES=1 python3 scripts/target_slot.py cargo test -p app
+  --test notices`; `cargo test` fails until then. A crate whose published
+  archive holds no licence file takes its texts from
+  `crates/app/notices/<name>-<version>/`, fetched from the commit its
+  `.cargo_vcs_info.json` names. A toolchain bump renews
+  `crates/app/notices/rust-<channel>/` from the new toolchain: its
+  `share/doc/rust/COPYRIGHT-library.html` and `licenses/`; under `library/`,
+  the licence files that rust-lang/rust's `library/` holds at the new tag for
+  `compiler-builtins` (and its `libm`), `portable-simd`'s `core_simd` and
+  `stdarch`'s `core_arch`; and under `crates/`, a folder of texts for each
+  crate from crates.io whose rlib `lib/rustlib/x86_64-pc-windows-msvc/lib`
+  holds and the executable links.
 
 ## API contract
 
