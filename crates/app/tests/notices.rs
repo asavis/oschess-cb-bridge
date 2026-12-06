@@ -13,8 +13,12 @@
 //!
 //! which writes the file instead. A crate whose published archive holds no
 //! licence file takes its texts from `notices/<name>-<version>/`, fetched from
-//! the commit its `.cargo_vcs_info.json` names; `notices/rust/` holds the
-//! Rust standard library's.
+//! the commit its `.cargo_vcs_info.json` names. `notices/rust-<channel>/`
+//! holds the standard library's, for the toolchain `rust-toolchain.toml`
+//! pins: the files of its own notice, from the toolchain's
+//! `share/doc/rust/COPYRIGHT-library.html` and `licenses/`, and a folder per
+//! crate from crates.io that the library links for `TARGET`, as the rlibs
+//! under `lib/rustlib/<TARGET>/lib` name them.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -29,8 +33,6 @@ const TARGET: &str = "x86_64-pc-windows-msvc";
 const NOTICES: &str = "ui/third-party-notices.txt";
 /// Texts a crate's published archive lacks, under the app's crate.
 const EXTRA: &str = "notices";
-/// The folder of `EXTRA` that holds the Rust standard library's texts.
-const RUST: &str = "rust";
 /// The only source a crate of the build may come from.
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// The width of the rules between parts and texts.
@@ -71,6 +73,13 @@ struct Crate {
     licence: Option<String>,
     repository: Option<String>,
     texts: Vec<(String, String)>,
+}
+
+/// The channel `rust-toolchain.toml` pins, which builds every release.
+fn toolchain() -> String {
+    let file = fs::read_to_string(app_dir().join("../../rust-toolchain.toml")).expect("rust-toolchain.toml");
+    let line = file.lines().find_map(|line| line.trim().strip_prefix("channel")).expect("a channel line");
+    line.trim().trim_start_matches('=').trim().trim_matches('"').to_string()
 }
 
 /// What `cargo <args> --manifest-path <the workspace's>` prints.
@@ -149,10 +158,15 @@ fn linked(meta: &Value) -> Vec<&Value> {
     linked
 }
 
-/// A licence, notice or copyright file, by its name.
-fn is_licence(file: &str) -> bool {
-    let file = file.to_ascii_lowercase();
-    ["licen", "copying", "copyright", "notice", "unlicense"].iter().any(|start| file.starts_with(start))
+/// A licence, notice or copyright file, by its path in the crate with `/`
+/// between folders: its name says so, or it lies in a `LICENSES` folder,
+/// where the REUSE layout keeps one text per licence.
+fn is_licence(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    ["licen", "copying", "copyright", "notice", "unlicense"].iter().any(|start| name.starts_with(start))
+        || parts.any(|folder| folder == "licenses" || folder == "licences")
 }
 
 /// `raw` as UTF-8 with LF line ends, no trailing spaces and no blank lines at
@@ -164,9 +178,9 @@ fn normalise(raw: &[u8], what: &Path) -> String {
     lines.join("\n").trim_matches('\n').to_string()
 }
 
-/// The files under `dir`, at any depth, whose name `wanted` accepts, as
-/// (path from `dir` with `/` between folders, text), in path order. A file
-/// with no text once normalised is left out.
+/// The files under `dir`, at any depth, whose path from `dir` (with `/`
+/// between folders) `wanted` accepts, as (that path, text), in path order. A
+/// file with no text once normalised is left out.
 fn texts_in(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut folders = vec![dir.to_path_buf()];
@@ -176,13 +190,16 @@ fn texts_in(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<(String, String)> 
             let (path, kind) = (entry.path(), entry.file_type().expect("a file type"));
             if kind.is_dir() {
                 folders.push(path);
-            } else if kind.is_file() && entry.file_name().to_str().is_some_and(&wanted) {
-                let text = normalise(&fs::read(&path).expect("a readable licence file"), &path);
-                if !text.is_empty() {
-                    let relative = path.strip_prefix(dir).expect("a path under the folder");
-                    let parts: Vec<String> =
-                        relative.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                    found.push((parts.join("/"), text));
+            } else if kind.is_file() {
+                let relative = path.strip_prefix(dir).expect("a path under the folder");
+                let parts: Vec<String> =
+                    relative.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                let relative = parts.join("/");
+                if wanted(&relative) {
+                    let text = normalise(&fs::read(&path).expect("a readable licence file"), &path);
+                    if !text.is_empty() {
+                        found.push((relative, text));
+                    }
                 }
             }
         }
@@ -213,14 +230,36 @@ fn crate_texts(dir: &Path, license_file: Option<&str>, extra: Option<&Path>) -> 
     texts
 }
 
+/// The Rust standard library's own texts, from the files directly in `dir`,
+/// and the crates from crates.io it links, one folder of `dir` each, named
+/// `<name>-<version>`.
+fn standard_library(dir: &Path) -> (Vec<(String, String)>, Vec<Crate>) {
+    let own = texts_in(dir, |path| !path.contains('/'));
+    let mut crates = Vec::new();
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let entry = entry.expect("a directory entry");
+        if !entry.file_type().expect("a file type").is_dir() {
+            continue;
+        }
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let (name, version) = folder.rsplit_once('-').unwrap_or_else(|| panic!("{folder} is not <name>-<version>"));
+        let texts = texts_in(&entry.path(), |_| true);
+        assert!(!texts.is_empty(), "{folder} of the standard library has no licence text");
+        let (name, version) = (name.to_string(), version.to_string());
+        crates.push(Crate { name, version, licence: None, repository: None, texts });
+    }
+    crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    (own, crates)
+}
+
 /// The crates the app links with their texts, and the folders of `EXTRA`
-/// that no crate used.
-fn crates(meta: &Value) -> (Vec<Crate>, Vec<String>) {
+/// that no crate used, leaving out `rust`, the standard library's.
+fn crates(meta: &Value, rust: &str) -> (Vec<Crate>, Vec<String>) {
     let extra = app_dir().join(EXTRA);
     let mut unused: HashSet<String> = fs::read_dir(&extra)
         .expect("the notices folder")
         .map(|entry| entry.expect("a directory entry").file_name().to_string_lossy().into_owned())
-        .filter(|name| name != RUST)
+        .filter(|name| name != rust)
         .collect();
     let mut crates = Vec::new();
     for package in linked(meta) {
@@ -269,26 +308,38 @@ fn heading(out: &mut String, title: &str) {
     out.push_str(&format!("\n\n{}\n{title}\n{}\n", "=".repeat(RULE), "=".repeat(RULE)));
 }
 
-fn render(crates: &[Crate], rust: &[(String, String)]) -> String {
+/// A crate's entry: its name, version, licence, source, repository and the
+/// numbers of its texts.
+fn entry(out: &mut String, texts: &mut Texts, c: &Crate) {
+    out.push_str(&format!("\n{} {}\n", c.name, c.version));
+    if let Some(licence) = &c.licence {
+        out.push_str(&format!("    Licence: {licence}\n"));
+    }
+    out.push_str(&format!("    Source: https://crates.io/crates/{}/{}\n", c.name, c.version));
+    if let Some(repository) = &c.repository {
+        out.push_str(&format!("    Repository: {repository}\n"));
+    }
+    out.push_str(&format!("    Texts: {}\n", texts.refer(&c.texts)));
+}
+
+fn render(crates: &[Crate], channel: &str, rust: &[(String, String)], rust_crates: &[Crate]) -> String {
     let mut texts = Texts::default();
     let mut out = String::from(PREAMBLE);
-    heading(&mut out, "The Rust standard library");
-    out.push_str("\nBuilt into every Rust program.\n    Licence: MIT OR Apache-2.0\n");
-    out.push_str("    Source: https://github.com/rust-lang/rust\n");
+    heading(&mut out, &format!("The Rust standard library (Rust {channel})"));
+    out.push_str("\nBuilt into every Rust program. Its own notice, COPYRIGHT-library.txt, names\n");
+    out.push_str("the licence of each part; the Unicode tables of library/core/src/unicode\n");
+    out.push_str("are under Unicode-3.0.\n    Licence: Apache-2.0 OR MIT\n");
+    out.push_str(&format!("    Source: https://github.com/rust-lang/rust/tree/{channel}/library\n"));
     out.push_str(&format!("    Texts: {}\n", texts.refer(rust)));
+    out.push_str(&format!("\nFor {TARGET} it links these crates from crates.io:\n"));
+    for c in rust_crates {
+        entry(&mut out, &mut texts, c);
+    }
     heading(&mut out, "The installer");
     out.push_str(&format!("\n{INSTALLER}\n"));
     heading(&mut out, &format!("Crates ({}, for {TARGET})", crates.len()));
     for c in crates {
-        out.push_str(&format!("\n{} {}\n", c.name, c.version));
-        if let Some(licence) = &c.licence {
-            out.push_str(&format!("    Licence: {licence}\n"));
-        }
-        out.push_str(&format!("    Source: https://crates.io/crates/{}/{}\n", c.name, c.version));
-        if let Some(repository) = &c.repository {
-            out.push_str(&format!("    Repository: {repository}\n"));
-        }
-        out.push_str(&format!("    Texts: {}\n", texts.refer(&c.texts)));
+        entry(&mut out, &mut texts, c);
     }
     heading(&mut out, "Licence texts");
     for (index, text) in texts.texts.iter().enumerate() {
@@ -312,15 +363,22 @@ fn first_difference(committed: &str, expected: &str) -> String {
 
 #[test]
 fn the_notices_cover_every_crate_the_windows_app_links() {
+    let channel = toolchain();
+    let rust = format!("rust-{channel}");
+    let rust_dir = app_dir().join(EXTRA).join(&rust);
+    assert!(
+        rust_dir.is_dir(),
+        "the toolchain is {channel}: add crates/app/{EXTRA}/{rust}/ from its share/doc/rust/COPYRIGHT-library.html"
+    );
+    let (rust_texts, rust_crates) = standard_library(&rust_dir);
+    assert!(!rust_texts.is_empty(), "crates/app/{EXTRA}/{rust}/ holds no text of the standard library's own");
     let meta = metadata();
-    let (crates, unused) = crates(&meta);
+    let (crates, unused) = crates(&meta, &rust);
     assert!(
         unused.is_empty(),
         "crates/app/{EXTRA}/ holds texts for crates the Windows app does not link (a version bump?): {unused:?}"
     );
-    let rust = texts_in(&app_dir().join(EXTRA).join(RUST), |_| true);
-    assert!(!rust.is_empty(), "the Rust standard library's licence text is missing");
-    let expected = render(&crates, &rust);
+    let expected = render(&crates, &channel, &rust_texts, &rust_crates);
     let path = app_dir().join(NOTICES);
     if std::env::var_os("UPDATE_NOTICES").is_some() {
         fs::write(&path, &expected).expect("the notices file is written");
@@ -347,6 +405,16 @@ fn a_crate_gives_every_licence_file_at_any_depth_and_never_a_blank_one() {
     fs::write(dir.join("NOTICE"), "\n \n").unwrap();
     fs::write(dir.join("TERMS"), "\u{feff} \r\n").unwrap();
     fs::write(dir.join("extra/READ"), "upstream").unwrap();
+    // The REUSE layout: a pointer at the root, the texts in LICENSES/.
+    let reuse = dir.join("reuse");
+    fs::create_dir_all(reuse.join("LICENSES")).unwrap();
+    fs::create_dir_all(reuse.join("src/LicenseProtection")).unwrap();
+    fs::write(reuse.join("LICENSE"), "See LICENSES/.").unwrap();
+    fs::write(reuse.join("LICENSES/MIT.txt"), "MIT text").unwrap();
+    fs::write(reuse.join("LICENSES/BSD-3-Clause.txt"), "BSD text").unwrap();
+    fs::write(reuse.join("src/LicenseProtection/mod.rs"), "// code").unwrap();
+    let reused = crate_texts(&reuse, None, None);
+    fs::remove_dir_all(&reuse).unwrap();
     let texts = crate_texts(&dir, Some("TERMS"), None);
     let blank_only = crate_texts(&dir.join("extra"), Some("../TERMS"), None);
     let with_extra = crate_texts(&dir.join("src/tables"), None, Some(&dir.join("extra")));
@@ -355,6 +423,8 @@ fn a_crate_gives_every_licence_file_at_any_depth_and_never_a_blank_one() {
     assert_eq!(texts, [pair("LICENSE-MIT", "MIT"), pair("src/tables/LICENSE-UNICODE", "Unicode")]);
     assert!(blank_only.is_empty(), "{blank_only:?}");
     assert_eq!(with_extra, [pair("LICENSE-UNICODE", "Unicode"), pair("READ", "upstream")]);
+    let want = [pair("LICENSE", "See LICENSES/."), pair("LICENSES/BSD-3-Clause.txt", "BSD text")];
+    assert_eq!(reused, [&want[..], &[pair("LICENSES/MIT.txt", "MIT text")]].concat());
 }
 
 #[test]
@@ -364,5 +434,7 @@ fn every_text_is_normalised_the_same_on_every_checkout() {
     assert_eq!(normalise(b" \n\n", what), "");
     assert!(is_licence("LICENSE-MIT") && is_licence("license.spdx") && is_licence("COPYING"));
     assert!(is_licence("NOTICE.txt") && is_licence("UNLICENSE") && is_licence("Copyright.md"));
+    assert!(is_licence("LICENSES/MIT.txt") && is_licence("third/licences/zlib.txt") && is_licence("src/spin/LICENSE"));
     assert!(!is_licence("README.md") && !is_licence("Cargo.toml"));
+    assert!(!is_licence("src/Windows/Win32/Security/LicenseProtection/mod.rs"));
 }

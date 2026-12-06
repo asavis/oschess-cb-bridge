@@ -155,7 +155,11 @@ cause with its reproduction, or the instrumentation that will name it.
   --test notices`; `cargo test` fails until then. A crate whose published
   archive holds no licence file takes its texts from
   `crates/app/notices/<name>-<version>/`, fetched from the commit its
-  `.cargo_vcs_info.json` names.
+  `.cargo_vcs_info.json` names. A toolchain bump renews
+  `crates/app/notices/rust-<channel>/` from the new toolchain: its
+  `share/doc/rust/COPYRIGHT-library.html` and `licenses/`, and a folder of
+  texts for each crate from crates.io whose rlib
+  `lib/rustlib/x86_64-pc-windows-msvc/lib` holds and the executable links.
 
 ## API contract
 
