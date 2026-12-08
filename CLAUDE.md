@@ -118,8 +118,9 @@ tray icon, can be run on the development host's Windows 10 virtual machine,
 which runs a released Store package with the WebView2 Runtime (#401):
 `~/.local/share/oschess/bridge-winvm/README.md` says what it holds and how to
 start it. It is never left running, so stop it after the test. Its guest
-reaches nothing outside the host. It runs packages that exist: a build of
-unreleased code is made only by the release workflow. Its files are kept on the
+reaches nothing outside the host. It runs builds that exist: a release's
+package, or the tray app that `ci.yml` uploads on every push to `main`. A pull
+request that is not merged has no Windows build. Its files are kept on the
 host, not in this repository.
 
 A change to the reader is also run with `cbtool verify` over every local
