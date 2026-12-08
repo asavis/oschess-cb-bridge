@@ -113,6 +113,16 @@ with the toolchain, from `rust-toolchain.toml`). It stands in a stub for the
 Windows resource compiler that the app's build script calls. Say in the pull
 request what could not be run, such as tests of Windows-only behaviour.
 
+Windows-only behaviour, such as a window that does not open, WebView2 or the
+tray icon, can be run on the development host's Windows 10 virtual machine,
+which runs a released Store package with the WebView2 Runtime (#401):
+`~/.local/share/oschess/bridge-winvm/README.md` says what it holds and how to
+start it. It is never left running, so stop it after the test. Its guest
+reaches nothing outside the host. It runs builds that exist: a release's
+package, or the tray app that `ci.yml` uploads on every push to `main`. A pull
+request that is not merged has no Windows build. Its files are kept on the
+host, not in this repository.
+
 A change to the reader is also run with `cbtool verify` over every local
 database available, and the counts go in the pull request body. A reader change
 that has not decoded real databases is not ready.
