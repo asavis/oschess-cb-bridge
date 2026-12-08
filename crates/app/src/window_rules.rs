@@ -287,7 +287,18 @@ fn windows_are_built_in_one_place() {
     let files = sources();
     assert_eq!(count(&files, "WebviewWindowBuilder::"), [("windows.rs".to_string(), 1)]);
     let windows = &files.iter().find(|(n, _)| n == "windows.rs").unwrap().1;
-    assert!(body(windows, "build_window").unwrap().contains("WebviewWindowBuilder::new("));
+    let build = body(windows, "build_window").unwrap();
+    assert!(build.contains("WebviewWindowBuilder::new("));
+    assert!(
+        build.contains(".additional_browser_args(BROWSER_ARGS)"),
+        "every window must use the same WebView2 options"
+    );
+    let (_, args) = windows.split_once("const BROWSER_ARGS: &str =").expect("shared WebView2 arguments");
+    let literal = args.trim_start().strip_prefix('"').and_then(|s| s.split_once('"')).unwrap().0;
+    assert_eq!(
+        literal.split_ascii_whitespace().collect::<Vec<_>>(),
+        ["--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection", "--disable-renderer-backgrounding"]
+    );
 }
 
 #[test]
