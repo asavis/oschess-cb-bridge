@@ -79,6 +79,13 @@ const REOPEN_GUARD: Duration = Duration::from_millis(300);
 /// How long a window destroyed to be built again may take to be gone.
 const GONE_WAIT: Duration = Duration::from_secs(5);
 
+/// Keep a hidden flyout's renderer at normal priority while it draws. All
+/// windows share a WebView2 environment and must use the same options.
+/// Explicit arguments replace wry's defaults: compare its `create_environment`
+/// switches with these when upgrading wry.
+const BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-renderer-backgrounding";
+
 type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
 
 /// A window to build: its label, its page in `ui/` with the page's query, its
@@ -178,7 +185,9 @@ fn build_window(app: &AppHandle, spec: &Spec, attempt: u64) -> Result<WebviewWin
     }
     let lang = shared(app).strings.lang().code();
     let url = WebviewUrl::App(format!("{}.html?lang={lang}{}", spec.page, spec.query).into());
-    let builder = WebviewWindowBuilder::new(app, &spec.label, url).title(spec.title.as_str());
+    let builder = WebviewWindowBuilder::new(app, &spec.label, url)
+        .title(spec.title.as_str())
+        .additional_browser_args(BROWSER_ARGS);
     let builder = if spec.flyout.is_some() {
         let navigation = shared(app);
         let document = navigation.clone();
