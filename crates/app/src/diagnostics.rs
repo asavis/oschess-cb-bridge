@@ -166,6 +166,30 @@ fn one_line(text: &str) -> String {
     text.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" / ")
 }
 
+/// The runtime logs native creation errors with their target and HRESULT.
+struct RuntimeLogger;
+
+impl log::Log for RuntimeLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            bridge::log!("{}: {}", record.target(), one_line(&without_paths(&record.args().to_string())));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+pub fn install_runtime_logger() {
+    match log::set_logger(&RuntimeLogger) {
+        Ok(()) => log::set_max_level(log::LevelFilter::Error),
+        Err(e) => bridge::log!("the runtime logger could not be installed: {e}"),
+    }
+}
+
 /// Whether a window's script error is logged: a page that throws in a loop
 /// must not fill the log, whose size is capped.
 #[derive(Debug, PartialEq, Eq)]
@@ -198,6 +222,20 @@ impl PageErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_errors_reach_the_bridge_log_with_their_target() {
+        let dir = std::env::temp_dir().join(format!("bridge-runtime-log-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        bridge::log::open(&dir);
+        install_runtime_logger();
+        log::error!(target: "tauri_runtime_wry", r"creation failed 0x80004005 in C:\\Users\\Fixture\\profile");
+        log::warn!(target: "tauri_runtime_wry", "runtime warning marker");
+        let text = std::fs::read_to_string(dir.join(bridge::log::FILE_NAME)).unwrap();
+        assert!(text.contains("tauri_runtime_wry: creation failed 0x80004005 in <path>"), "{text}");
+        assert!(!text.contains("Fixture") && !text.contains("runtime warning marker"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn paths_leave_the_text() {
