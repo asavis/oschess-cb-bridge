@@ -46,6 +46,7 @@ pub(crate) fn channel() -> &'static Channel {
 }
 
 pub fn run() {
+    crate::diagnostics::install_runtime_logger();
     log_panics();
     let prefs = bridge::start::data_dir().ok().map(|dir| crate::prefs::load(&dir)).unwrap_or_default();
     let strings = Strings::new(prefs.language(system::display_language()));
@@ -155,7 +156,7 @@ pub fn run() {
             // Filed and sent before the exit: nothing sends it after (#342).
             let fingerprint = format!("{}:{}", diagnostics::source_file(file!()), line!());
             reporting::file_at_exit(Report {
-                flyout_timing: None,
+                opening: None,
                 kind: Kind::Error,
                 message: line,
                 tags: vec![],
@@ -178,13 +179,7 @@ fn log_panics() {
         let line = diagnostics::panic_line(thread.name(), location, info.payload_as_str().unwrap_or(""));
         bridge::log!("{line}");
         let at = location.map_or_else(String::new, |(file, line)| format!("{}:{line}", diagnostics::source_file(file)));
-        reporting::file(Report {
-            flyout_timing: None,
-            kind: Kind::Panic,
-            message: line,
-            tags: vec![],
-            fingerprint: at,
-        });
+        reporting::file(Report { opening: None, kind: Kind::Panic, message: line, tags: vec![], fingerprint: at });
         before(info);
     }));
 }

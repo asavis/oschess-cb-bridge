@@ -55,6 +55,7 @@ dependencies = [
  "bridge",
  "cbformat",
  "getrandom 0.3.4",
+ "log",
  "minisign-verify",
  "serde",
  "serde_json",

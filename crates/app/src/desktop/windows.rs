@@ -9,7 +9,7 @@
 //! `crate::window_rules` keeps it so.
 //!
 //! Opening a window is followed stage by stage (#332, `crate::opening`): a
-//! window whose page is not ready within `opening::LIMIT` is logged with the
+//! window that exceeds its creation or page deadline is logged with the
 //! stage it stopped at, and the user is told so in a native message. Before,
 //! the click did nothing and left nothing in the log. Where no WebView2
 //! Runtime was found as the app started, no window is built, and the user is
@@ -25,7 +25,7 @@ use tauri::{
 
 use super::{alerts, faults, reporting, shared, watchdog};
 use crate::i18n::Strings;
-use crate::opening::{self, FlyoutClick, LIMIT, Stage, WebView2AtStart};
+use crate::opening::{self, Check, FlyoutClick, LIMIT, Opening, Stage, WebView2AtStart};
 use crate::reports::{Kind, Report};
 use crate::status::Asked;
 use bridge::sync::lock;
@@ -121,7 +121,15 @@ fn spawn_window(app: &AppHandle, spec: Spec) {
         }
         match build_window(&app, &spec, attempt) {
             Ok(_) => {
-                shared(&app).openings.built(&spec.label, attempt, Instant::now());
+                let state = shared(&app);
+                state.openings.built(&spec.label, attempt, Instant::now());
+                // The worker has a handle. The event loop processes our marker
+                // after the queued native creation, even when WebView2 fails.
+                let label = spec.label.clone();
+                if let Err(e) = app.run_on_main_thread(move || state.openings.created(&label, attempt, Instant::now()))
+                {
+                    bridge::log!("the {} window creation checkpoint: {e}", spec.label);
+                }
                 if let Some(flyout) = spec.flyout {
                     flyout_built(&app, flyout);
                 }
@@ -129,8 +137,9 @@ fn spawn_window(app: &AppHandle, spec: Spec) {
             Err(e) => {
                 let line = format!("the {} window: {e}", spec.label);
                 bridge::log!("{line}");
-                shared(&app).openings.failed(&spec.label, attempt);
-                failed_to_open(&app, &spec.label, spec.flyout, Stage::Requested, &line, None);
+                if let Some(opening) = shared(&app).openings.failed(&spec.label, attempt) {
+                    failed_to_open(&app, &spec.label, spec.flyout, opening, &line, Instant::now());
+                }
             }
         }
     });
@@ -216,19 +225,24 @@ fn build_window(app: &AppHandle, spec: &Spec, attempt: u64) -> Result<WebviewWin
     (spec.configure)(builder).build().map_err(|e| e.to_string())
 }
 
-/// Watches `attempt` of `label`'s window from a thread of its own: a page that
-/// is not ready after [`LIMIT`] is logged, and the user is told.
+/// Watches native creation and then the page's first draw from a worker thread.
 fn watch_opening(app: &AppHandle, label: String, flyout: Option<u64>, attempt: u64) {
     let (watched, name) = (app.clone(), label.clone());
     let spawned = std::thread::Builder::new().name("window-watch".into()).spawn(move || {
-        std::thread::sleep(LIMIT);
-        let Some(opening) = shared(&watched).openings.overdue(&label, attempt) else { return };
-        let stage = opening.stage;
-        let now = Instant::now();
-        let timing = flyout.map(|_| opening.flyout_timeout(now, watchdog::heartbeat_age(now)));
-        let line = format!("the {label} window stopped at \"{}\" after {} s", stage.name(), LIMIT.as_secs());
-        bridge::log!("{line}");
-        failed_to_open(&watched, &label, flyout, stage, &line, timing);
+        loop {
+            let now = Instant::now();
+            match shared(&watched).openings.check(&label, attempt, now) {
+                Check::Done => return,
+                Check::Wait(wait) => std::thread::sleep(wait),
+                Check::Overdue(opening) => {
+                    let elapsed = opening.elapsed(now).as_secs();
+                    let line = format!("the {label} window stopped at \"{}\" after {elapsed} s", opening.stage.name());
+                    bridge::log!("{line}");
+                    failed_to_open(&watched, &label, flyout, opening, &line, now);
+                    return;
+                }
+            }
+        }
     });
     if let Err(e) = spawned {
         bridge::fault!("the {name} window is not watched: {e}");
@@ -239,19 +253,13 @@ fn watch_opening(app: &AppHandle, label: String, flyout: Option<u64>, attempt: u
 /// report's message, and tells the user in a native message how far it got,
 /// with the report's code, copied. A flyout no click waits for any more is
 /// reported and not shown: nobody is waiting for it.
-fn failed_to_open(
-    app: &AppHandle,
-    label: &str,
-    flyout: Option<u64>,
-    stage: Stage,
-    line: &str,
-    timing: Option<opening::FlyoutTiming>,
-) {
+fn failed_to_open(app: &AppHandle, label: &str, flyout: Option<u64>, opening: Opening, line: &str, now: Instant) {
+    let stage = opening.stage;
     // Every flyout under one name in the report.
     let label = if flyout.is_some() { "flyout" } else { label };
     let code = reporting::file(Report {
         kind: Kind::Window,
-        flyout_timing: timing,
+        opening: Some(opening.timing(now, watchdog::heartbeat_age(now))),
         message: line.to_string(),
         tags: vec![("window", label.to_string()), ("stage", stage.name().to_string())],
         fingerprint: format!("{label} {}", stage.name()),

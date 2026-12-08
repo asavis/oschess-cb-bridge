@@ -54,7 +54,7 @@ pub fn start(app: &AppHandle) {
                     // Reported from this thread: the event loop is what failed (#333).
                     let tags = vec![("busy", what.clone())];
                     reporting::file(Report {
-                        flyout_timing: None,
+                        opening: None,
                         kind: Kind::Stall,
                         message: line,
                         tags,

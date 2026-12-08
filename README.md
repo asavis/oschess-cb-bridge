@@ -383,10 +383,12 @@ computer, what it connects to depends on where you got it:
   your databases, your pairing code and your user and computer names. A
   report has no account, no user or computer name, and nothing it could tell
   you apart by; the message about a window that did not open shows the
-  report's code, so that you can quote it to oschess. A flyout timeout also
-  includes milliseconds from its opening request to each observed startup
-  step, the bundled document's response status when available, and the age
-  of the last event-loop reply. «Send failure reports»
+  report's code, so that you can quote it to oschess. A window failure
+  includes `extra.opening` with milliseconds from the request to failure,
+  when the bridge received a window handle and when WebView2 creation ended,
+  if observed. It also includes the age of the last event-loop reply, when
+  known. The flyout adds its observed page startup steps and the bundled
+  document's response status, when available. «Send failure reports»
   in the settings, on unless you turn it off, stops all of them but the one
   you send from the menu. A report waits in the `reports` folder of the data
   folder until it goes, at most 20 of them, and the same failure goes at
