@@ -128,6 +128,7 @@ pub struct Report {
     pub tags: Vec<(&'static str, String)>,
     /// What makes two reports one failure: sent once a day per version.
     pub fingerprint: String,
+    pub flyout_timing: Option<crate::opening::FlyoutTiming>,
 }
 
 impl Report {
@@ -138,6 +139,7 @@ impl Report {
     pub fn script(label: &str, logged: &str) -> Report {
         let first: String = logged.chars().take(160).collect();
         Report {
+            flyout_timing: None,
             kind: Kind::Script,
             message: logged.to_string(),
             tags: vec![("window", label.to_string())],
@@ -209,6 +211,10 @@ pub fn event(report: &Report, context: &Context, id: [u8; 16], now: SystemTime) 
     }
     let from = context.log.len().saturating_sub(LOG_LINES);
     let log: Vec<String> = context.log[from..].iter().map(|l| clean(l)).collect();
+    let mut extra = json!({ "log": log, "uptimeSeconds": context.uptime.as_secs() });
+    if let Some(timing) = &report.flyout_timing {
+        extra["flyoutOpening"] = json!(timing);
+    }
     let payload = json!({
         "event_id": id,
         "timestamp": now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
@@ -225,7 +231,7 @@ pub fn event(report: &Report, context: &Context, id: [u8; 16], now: SystemTime) 
             "os": { "name": "Windows", "version": clean(&context.windows) },
             "app": { "app_version": context.version },
         },
-        "extra": { "log": log, "uptimeSeconds": context.uptime.as_secs() },
+        "extra": extra,
         "fingerprint": [report.kind.tag(), clean(&report.fingerprint)],
     })
     .to_string();
@@ -482,11 +488,63 @@ mod tests {
 
     fn window_report() -> Report {
         Report {
+            flyout_timing: None,
             kind: Kind::Window,
             message: "the settings window stopped at \"built\" after 10 s".into(),
             tags: vec![("window", "settings".into()), ("stage", "built".into())],
             fingerprint: "settings built".into(),
         }
+    }
+
+    #[test]
+    fn flyout_timeout_carries_only_observed_steps_for_its_attempt() {
+        use crate::opening::{FlyoutStep, LIMIT, Openings, PageStep};
+        use std::time::Instant;
+
+        let openings = Openings::default();
+        let start = Instant::now();
+        let label = "flyout-1";
+        let a = openings.request(label, start).unwrap();
+        // Another opening of the same label replaced the first.
+        let start = start + LIMIT;
+        let b = openings.request(label, start).unwrap();
+        openings.observe(label, Some(a), FlyoutStep::Document(404), start);
+        assert!(openings.overdue(label, a).is_none());
+        let at = |ms| start + Duration::from_millis(ms);
+        openings.observe(label, Some(b), FlyoutStep::Navigation, at(21));
+        // The native build result and page callbacks can arrive out of order.
+        openings.observe(label, None, FlyoutStep::Page(PageStep::Script), at(50));
+        openings.built(label, b, at(52));
+        openings.observe(label, Some(b), FlyoutStep::Document(200), at(55));
+        openings.observe(label, Some(b), FlyoutStep::Document(304), at(62));
+
+        let mut report = window_report();
+        report.fingerprint = "flyout built".into();
+        report.tags[0].1 = "flyout".into();
+        let overdue = openings.overdue(label, b).unwrap();
+        report.flyout_timing = Some(overdue.flyout_timeout(start + LIMIT, Some(Duration::from_millis(313))));
+        let p = payload(&event(&report, &context(), [1; 16], UNIX_EPOCH).envelope).unwrap();
+        let timing = &p["extra"]["flyoutOpening"];
+        assert_eq!(
+            timing,
+            &json!({
+                "checkpointsMs": {"handle": 52, "navigation": 21, "document": 55, "script": 50},
+                "documentStatus": 200, "elapsedMs": 10000, "heartbeatAgeMs": 313
+            })
+        );
+        assert_eq!(p["fingerprint"], json!(["window", "flyout built"]));
+
+        openings.ready(label);
+        assert!(openings.overdue(label, b).is_none());
+        let empty = openings.request("flyout-2", start).unwrap();
+        let timing = openings.overdue("flyout-2", empty).unwrap().flyout_timeout(start + LIMIT, None);
+        assert_eq!(
+            json!(timing),
+            json!({
+                "checkpointsMs": {}, "documentStatus": null, "elapsedMs": 10000, "heartbeatAgeMs": null
+            })
+        );
+        assert!(serde_json::from_str::<PageStep>(r#""a private path""#).is_err());
     }
 
     #[test]
@@ -556,6 +614,7 @@ mod tests {
         );
         context.log.push("2026-10-16T10:00:00Z served Mega Database 2024 with tokentokentokentoken".into());
         let report = Report {
+            flyout_timing: None,
             kind: Kind::Panic,
             message: "panic in the thread main at x.rs:1: Olena's C:/Users/Olena/x.toml".into(),
             tags: vec![],
@@ -575,6 +634,7 @@ mod tests {
     #[test]
     fn a_manual_report_is_not_an_error() {
         let report = Report {
+            flyout_timing: None,
             kind: Kind::Manual,
             message: "a report by hand".into(),
             tags: vec![],
@@ -719,7 +779,7 @@ mod tests {
     }
 
     fn filed_as(outbox: &Outbox, kind: Kind, n: u8) -> PathBuf {
-        let report = Report { kind, message: "x".into(), tags: vec![], fingerprint: "x".into() };
+        let report = Report { flyout_timing: None, kind, message: "x".into(), tags: vec![], fingerprint: "x".into() };
         let at = UNIX_EPOCH + Duration::from_secs(1000 + u64::from(n));
         outbox.put(&event(&report, &context(), [n; 16], at), at).unwrap()
     }

@@ -23,7 +23,7 @@ use tauri::{
     Window, WindowEvent, Wry,
 };
 
-use super::{alerts, faults, reporting, shared};
+use super::{alerts, faults, reporting, shared, watchdog};
 use crate::i18n::Strings;
 use crate::opening::{self, FlyoutClick, LIMIT, Stage, WebView2AtStart};
 use crate::reports::{Kind, Report};
@@ -112,9 +112,9 @@ fn spawn_window(app: &AppHandle, spec: Spec) {
         if faults::on("build-hangs") {
             std::future::pending::<()>().await;
         }
-        match build_window(&app, &spec) {
+        match build_window(&app, &spec, attempt) {
             Ok(_) => {
-                shared(&app).openings.built(&spec.label, attempt);
+                shared(&app).openings.built(&spec.label, attempt, Instant::now());
                 if let Some(flyout) = spec.flyout {
                     flyout_built(&app, flyout);
                 }
@@ -123,7 +123,7 @@ fn spawn_window(app: &AppHandle, spec: Spec) {
                 let line = format!("the {} window: {e}", spec.label);
                 bridge::log!("{line}");
                 shared(&app).openings.failed(&spec.label, attempt);
-                failed_to_open(&app, &spec.label, spec.flyout, Stage::Requested, &line);
+                failed_to_open(&app, &spec.label, spec.flyout, Stage::Requested, &line, None);
             }
         }
     });
@@ -172,13 +172,38 @@ fn webview2_found(app: &AppHandle, spec: &Spec) -> bool {
     opening::webview2_found(lookup, window, &shared(app).strings, file, tell)
 }
 
-fn build_window(app: &AppHandle, spec: &Spec) -> Result<WebviewWindow, String> {
+fn build_window(app: &AppHandle, spec: &Spec, attempt: u64) -> Result<WebviewWindow, String> {
     if faults::on("build-fails") {
         return Err("the fault build-fails".to_string());
     }
     let lang = shared(app).strings.lang().code();
     let url = WebviewUrl::App(format!("{}.html?lang={lang}{}", spec.page, spec.query).into());
     let builder = WebviewWindowBuilder::new(app, &spec.label, url).title(spec.title.as_str());
+    let builder = if spec.flyout.is_some() {
+        let navigation = shared(app);
+        let document = navigation.clone();
+        let label = spec.label.clone();
+        let document_label = label.clone();
+        builder
+            .on_navigation(move |url| {
+                if url.path() == "/flyout.html" {
+                    navigation.openings.observe(&label, Some(attempt), opening::FlyoutStep::Navigation, Instant::now());
+                }
+                true
+            })
+            .on_web_resource_request(move |request, response| {
+                if request.uri().path() == "/flyout.html" {
+                    document.openings.observe(
+                        &document_label,
+                        Some(attempt),
+                        opening::FlyoutStep::Document(response.status().as_u16()),
+                        Instant::now(),
+                    );
+                }
+            })
+    } else {
+        builder
+    };
     (spec.configure)(builder).build().map_err(|e| e.to_string())
 }
 
@@ -188,10 +213,13 @@ fn watch_opening(app: &AppHandle, label: String, flyout: Option<u64>, attempt: u
     let (watched, name) = (app.clone(), label.clone());
     let spawned = std::thread::Builder::new().name("window-watch".into()).spawn(move || {
         std::thread::sleep(LIMIT);
-        let Some(stage) = shared(&watched).openings.overdue(&label, attempt) else { return };
+        let Some(opening) = shared(&watched).openings.overdue(&label, attempt) else { return };
+        let stage = opening.stage;
+        let now = Instant::now();
+        let timing = flyout.map(|_| opening.flyout_timeout(now, watchdog::heartbeat_age(now)));
         let line = format!("the {label} window stopped at \"{}\" after {} s", stage.name(), LIMIT.as_secs());
         bridge::log!("{line}");
-        failed_to_open(&watched, &label, flyout, stage, &line);
+        failed_to_open(&watched, &label, flyout, stage, &line, timing);
     });
     if let Err(e) = spawned {
         bridge::fault!("the {name} window is not watched: {e}");
@@ -202,11 +230,19 @@ fn watch_opening(app: &AppHandle, label: String, flyout: Option<u64>, attempt: u
 /// report's message, and tells the user in a native message how far it got,
 /// with the report's code, copied. A flyout no click waits for any more is
 /// reported and not shown: nobody is waiting for it.
-fn failed_to_open(app: &AppHandle, label: &str, flyout: Option<u64>, stage: Stage, line: &str) {
+fn failed_to_open(
+    app: &AppHandle,
+    label: &str,
+    flyout: Option<u64>,
+    stage: Stage,
+    line: &str,
+    timing: Option<opening::FlyoutTiming>,
+) {
     // Every flyout under one name in the report.
     let label = if flyout.is_some() { "flyout" } else { label };
     let code = reporting::file(Report {
         kind: Kind::Window,
+        flyout_timing: timing,
         message: line.to_string(),
         tags: vec![("window", label.to_string()), ("stage", stage.name().to_string())],
         fingerprint: format!("{label} {}", stage.name()),

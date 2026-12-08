@@ -96,6 +96,7 @@ pub fn run() {
         commands::open_pairing,
         commands::check_updates,
         commands::update_progress,
+        commands::flyout_checkpoint,
         commands::window_ready,
         commands::report_ui_error,
     ];
@@ -153,7 +154,13 @@ pub fn run() {
             bridge::log!("{line}");
             // Filed and sent before the exit: nothing sends it after (#342).
             let fingerprint = format!("{}:{}", diagnostics::source_file(file!()), line!());
-            reporting::file_at_exit(Report { kind: Kind::Error, message: line, tags: vec![], fingerprint });
+            reporting::file_at_exit(Report {
+                flyout_timing: None,
+                kind: Kind::Error,
+                message: line,
+                tags: vec![],
+                fingerprint,
+            });
             std::process::exit(1);
         }
     }
@@ -171,7 +178,13 @@ fn log_panics() {
         let line = diagnostics::panic_line(thread.name(), location, info.payload_as_str().unwrap_or(""));
         bridge::log!("{line}");
         let at = location.map_or_else(String::new, |(file, line)| format!("{}:{line}", diagnostics::source_file(file)));
-        reporting::file(Report { kind: Kind::Panic, message: line, tags: vec![], fingerprint: at });
+        reporting::file(Report {
+            flyout_timing: None,
+            kind: Kind::Panic,
+            message: line,
+            tags: vec![],
+            fingerprint: at,
+        });
         before(info);
     }));
 }

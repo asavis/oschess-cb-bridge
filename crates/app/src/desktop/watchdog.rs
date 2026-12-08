@@ -17,18 +17,25 @@ use bridge::sync::lock;
 /// How often the event loop is asked for a beat.
 const BEAT: Duration = Duration::from_secs(5);
 
+/// Only an actual event-loop reply sets this timestamp.
+static LAST_REPLY: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn heartbeat_age(now: Instant) -> Option<Duration> {
+    lock(&LAST_REPLY).map(|beat| now.saturating_duration_since(beat))
+}
+
 pub fn start(app: &AppHandle) {
     let app = app.clone();
     let spawned = std::thread::Builder::new().name("event-loop-watch".into()).spawn(move || {
-        let last = Arc::new(Mutex::new(Instant::now()));
+        let start = Instant::now();
         let asked = Arc::new(AtomicBool::new(false));
         let mut watch = Watch::default();
         loop {
             // One beat asked at a time: a stalled event loop does not pile them up.
             if !asked.swap(true, Ordering::AcqRel) {
-                let (beat, answered) = (last.clone(), asked.clone());
+                let answered = asked.clone();
                 let posted = app.run_on_main_thread(move || {
-                    *lock(&beat) = Instant::now();
+                    *lock(&LAST_REPLY) = Some(Instant::now());
                     answered.store(false, Ordering::Release);
                 });
                 // The event loop has ended: the app is exiting.
@@ -37,7 +44,7 @@ pub fn start(app: &AppHandle) {
                 }
             }
             std::thread::sleep(BEAT);
-            let (beat, now) = (*lock(&last), Instant::now());
+            let (beat, now) = (lock(&LAST_REPLY).unwrap_or(start), Instant::now());
             match watch.check(beat, now) {
                 Some(Event::Stopped { silent }) => {
                     let running = BUSY.current();
@@ -46,7 +53,13 @@ pub fn start(app: &AppHandle) {
                     bridge::log!("{line}");
                     // Reported from this thread: the event loop is what failed (#333).
                     let tags = vec![("busy", what.clone())];
-                    reporting::file(Report { kind: Kind::Stall, message: line, tags, fingerprint: what });
+                    reporting::file(Report {
+                        flyout_timing: None,
+                        kind: Kind::Stall,
+                        message: line,
+                        tags,
+                        fingerprint: what,
+                    });
                 }
                 Some(Event::Answered { after }) => {
                     bridge::log!("the event loop answered again after {} s", after.as_secs());

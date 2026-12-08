@@ -8,13 +8,14 @@ let LANG = null;
 let WORDS = {};
 const DICTIONARIES = {};
 
-async function loadWords() {
+async function loadWords(dictionariesLoaded) {
   // Load both once: an older fetch can never undo a later language choice.
   await Promise.all(['uk', 'en'].map(async (lang) => {
     const response = await fetch(`i18n/${lang}.json`);
     if (!response.ok) throw new Error(`Language dictionary: ${response.status}`);
     DICTIONARIES[lang] = await response.json();
   }));
+  dictionariesLoaded?.();
   // Subscribe before reading. If a change arrives before the reply, keep it.
   let changed = false;
   await on('language', (lang) => {

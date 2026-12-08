@@ -419,6 +419,12 @@ pub fn open_pairing_now(app: &AppHandle) {
     }
 }
 
+/// The label comes from the calling webview. Each flyout has its own.
+#[tauri::command]
+pub fn flyout_checkpoint(state: SharedState<'_>, window: WebviewWindow, step: crate::opening::PageStep) {
+    state.openings.observe(window.label(), None, crate::opening::FlyoutStep::Page(step), std::time::Instant::now());
+}
+
 /// A window's page has drawn what it shows first (#332): its opening is done.
 #[tauri::command]
 pub fn window_ready(app: AppHandle, window: WebviewWindow) {
