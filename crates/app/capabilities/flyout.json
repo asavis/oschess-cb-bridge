@@ -11,6 +11,7 @@
     "allow-open-settings",
     "allow-hide-flyout",
     "allow-fit-flyout",
+    "allow-flyout-checkpoint",
     "allow-window-ready",
     "allow-report-ui-error"
   ]

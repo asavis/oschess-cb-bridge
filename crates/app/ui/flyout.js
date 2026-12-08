@@ -7,7 +7,17 @@ function retranslate() {
   if (currentView) render(currentView);
 }
 
+// Do not make opening the window depend on the diagnostic IPC succeeding.
+async function checkpoint(step) {
+  try {
+    await call('flyout_checkpoint', { step });
+  } catch {
+    // The readiness call and the existing error reporting still run.
+  }
+}
+
 async function main() {
+  void checkpoint('script');
   // The buttons work before the words load: a failure there must not leave
   // the gear without its click (#332).
   document.getElementById('settings').addEventListener('click', () =>
@@ -16,13 +26,17 @@ async function main() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') call('hide_flyout');
   });
-  await loadWords();
+  await loadWords(() => { void checkpoint('dictionaries'); });
+  void checkpoint('language');
   document.getElementById('settings').append(icon('gear'));
   document.getElementById('open').prepend(icon('open', 16));
   // The window follows the panel's height, whatever changes it.
   const panel = document.getElementById('panel');
   new ResizeObserver(() => call('fit_flyout', { height: panel.offsetHeight })).observe(panel);
-  render(await call('view'));
+  const view = await call('view');
+  void checkpoint('view');
+  render(view);
+  void checkpoint('rendered');
   on('view', render);
   // The app follows each window's opening up to here (#332).
   call('window_ready');

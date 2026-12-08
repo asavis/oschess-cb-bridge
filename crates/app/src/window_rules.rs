@@ -348,8 +348,16 @@ fn commands_that_open_windows_are_async() {
 /// memory or move a window, and `check_updates` starts a thread of its own.
 /// Every other command is asynchronous, so that one waiting on the disk or on
 /// Windows cannot leave the whole tray dead (#332).
-const ON_THE_EVENT_LOOP: [&str; 7] =
-    ["view", "language", "hide_flyout", "fit_flyout", "check_updates", "update_progress", "window_ready"];
+const ON_THE_EVENT_LOOP: [&str; 8] = [
+    "view",
+    "language",
+    "hide_flyout",
+    "fit_flyout",
+    "check_updates",
+    "update_progress",
+    "window_ready",
+    "flyout_checkpoint",
+];
 
 #[test]
 fn only_quick_commands_are_synchronous() {

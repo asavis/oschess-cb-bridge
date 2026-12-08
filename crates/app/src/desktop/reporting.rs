@@ -112,6 +112,7 @@ pub fn file(report: Report) -> Option<String> {
 fn raise(file: &str, line: u32, text: &str) {
     let Some(reporter) = REPORTER.get() else { return };
     let report = Report {
+        flyout_timing: None,
         kind: Kind::Error,
         message: text.to_string(),
         tags: vec![],
@@ -301,6 +302,7 @@ pub fn by_hand(app: &AppHandle) {
             return;
         }
         let report = Report {
+            flyout_timing: None,
             kind: Kind::Manual,
             message: "a report sent by hand".into(),
             tags: vec![],
@@ -356,6 +358,7 @@ mod tests {
 
     fn failure(fingerprint: &str) -> Report {
         Report {
+            flyout_timing: None,
             kind: Kind::Error,
             message: "the app cannot start: no tray".into(),
             tags: vec![],

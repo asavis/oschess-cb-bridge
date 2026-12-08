@@ -9,7 +9,8 @@
 //! answered at the start ([`WebView2AtStart`], [`webview2_found`], #389).
 
 use bridge::sync::lock;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -147,11 +148,41 @@ pub struct Openings {
     attempts: AtomicU64,
 }
 
+/// Only these five milestones can be sent by the bundled flyout page.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PageStep {
+    Script,
+    Dictionaries,
+    Language,
+    View,
+    Rendered,
+}
+
 #[derive(Clone, Copy, Debug)]
-struct Opening {
+pub enum FlyoutStep {
+    Navigation,
+    Document(u16),
+    Page(PageStep),
+}
+
+/// Times are measured on the bridge's monotonic clock, from the request to
+/// the first observation of each milestone. Missing keys mean unobserved.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlyoutTiming {
+    checkpoints_ms: BTreeMap<&'static str, u128>,
+    document_status: Option<u16>,
+    elapsed_ms: u128,
+    heartbeat_age_ms: Option<u128>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Opening {
     attempt: u64,
-    stage: Stage,
+    pub stage: Stage,
     since: Instant,
+    timing: FlyoutTiming,
 }
 
 impl Openings {
@@ -167,16 +198,46 @@ impl Openings {
             return None;
         }
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
-        latest.insert(label.to_string(), Opening { attempt, stage: Stage::Requested, since: now });
+        latest.insert(
+            label.to_string(),
+            Opening { attempt, stage: Stage::Requested, since: now, timing: FlyoutTiming::default() },
+        );
         Some(attempt)
     }
 
     /// Tauri returned `attempt`'s window. A page that said it was ready before
     /// Tauri returned stays ready.
-    pub fn built(&self, label: &str, attempt: u64) {
+    pub fn built(&self, label: &str, attempt: u64, now: Instant) {
         if let Some(o) = self.lock().get_mut(label).filter(|o| o.attempt == attempt && o.stage == Stage::Requested) {
             o.stage = Stage::Built;
+            if label.starts_with("flyout-") {
+                o.timing.checkpoints_ms.insert("handle", now.saturating_duration_since(o.since).as_millis());
+            }
         }
+    }
+
+    /// Native callbacks carry the attempt. Page IPC takes its unique flyout
+    /// label from the calling webview. A closed or ready flyout records nothing.
+    pub fn observe(&self, label: &str, attempt: Option<u64>, step: FlyoutStep, now: Instant) {
+        let mut latest = self.lock();
+        let Some(o) =
+            latest.get_mut(label).filter(|o| o.stage != Stage::Ready && attempt.is_none_or(|a| a == o.attempt))
+        else {
+            return;
+        };
+        let key = match step {
+            FlyoutStep::Navigation => "navigation",
+            FlyoutStep::Document(status) => {
+                o.timing.document_status.get_or_insert(status);
+                "document"
+            }
+            FlyoutStep::Page(PageStep::Script) => "script",
+            FlyoutStep::Page(PageStep::Dictionaries) => "dictionaries",
+            FlyoutStep::Page(PageStep::Language) => "language",
+            FlyoutStep::Page(PageStep::View) => "view",
+            FlyoutStep::Page(PageStep::Rendered) => "rendered",
+        };
+        o.timing.checkpoints_ms.entry(key).or_insert_with(|| now.saturating_duration_since(o.since).as_millis());
     }
 
     /// `label`'s page has drawn. A page does not know its attempt; it is the
@@ -209,8 +270,8 @@ impl Openings {
 
     /// The stage `attempt` stopped at, when it is still `label`'s latest
     /// opening and its page is not ready; asked once [`LIMIT`] has passed.
-    pub fn overdue(&self, label: &str, attempt: u64) -> Option<Stage> {
-        self.lock().get(label).filter(|o| o.attempt == attempt && o.stage != Stage::Ready).map(|o| o.stage)
+    pub fn overdue(&self, label: &str, attempt: u64) -> Option<Opening> {
+        self.lock().get(label).filter(|o| o.attempt == attempt && o.stage != Stage::Ready).cloned()
     }
 
     /// Whether `label`'s existing window can be brought forward at `now`: its
@@ -222,6 +283,14 @@ impl Openings {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Opening>> {
         lock(&self.latest)
+    }
+}
+
+impl Opening {
+    pub fn flyout_timeout(mut self, now: Instant, heartbeat_age: Option<Duration>) -> FlyoutTiming {
+        self.timing.elapsed_ms = now.saturating_duration_since(self.since).as_millis();
+        self.timing.heartbeat_age_ms = heartbeat_age.map(|d| d.as_millis());
+        self.timing
     }
 }
 
@@ -296,6 +365,7 @@ pub fn webview2_found<E: Display>(
         Err(e) => e,
     };
     let code = file(Report {
+        flyout_timing: None,
         kind: Kind::WebView2,
         message: format!("no WebView2 Runtime was found, so the {window} window is not built: {missing}"),
         tags: vec![("window", window.to_string())],
@@ -398,19 +468,19 @@ mod tests {
     fn a_window_that_gets_ready_is_not_overdue() {
         let openings = Openings::default();
         let attempt = openings.request("settings", Instant::now()).unwrap();
-        openings.built("settings", attempt);
+        openings.built("settings", attempt, Instant::now());
         openings.ready("settings");
-        assert_eq!(openings.overdue("settings", attempt), None);
+        assert_eq!(openings.overdue("settings", attempt).map(|o| o.stage), None);
     }
 
     #[test]
     fn an_opening_is_overdue_at_the_stage_it_stopped_at() {
         let openings = Openings::default();
         let never_built = openings.request("settings", Instant::now()).unwrap();
-        assert_eq!(openings.overdue("settings", never_built), Some(Stage::Requested));
+        assert_eq!(openings.overdue("settings", never_built).map(|o| o.stage), Some(Stage::Requested));
         let never_ready = openings.request("first-run", Instant::now()).unwrap();
-        openings.built("first-run", never_ready);
-        assert_eq!(openings.overdue("first-run", never_ready), Some(Stage::Built));
+        openings.built("first-run", never_ready, Instant::now());
+        assert_eq!(openings.overdue("first-run", never_ready).map(|o| o.stage), Some(Stage::Built));
     }
 
     #[test]
@@ -418,8 +488,8 @@ mod tests {
         let openings = Openings::default();
         let attempt = openings.request("settings", Instant::now()).unwrap();
         openings.ready("settings");
-        openings.built("settings", attempt);
-        assert_eq!(openings.overdue("settings", attempt), None);
+        openings.built("settings", attempt, Instant::now());
+        assert_eq!(openings.overdue("settings", attempt).map(|o| o.stage), None);
     }
 
     #[test]
@@ -428,9 +498,9 @@ mod tests {
         let start = Instant::now();
         let first = openings.request("settings", start).unwrap();
         assert_eq!(openings.request("settings", start + LIMIT / 2), None);
-        openings.built("settings", first);
+        openings.built("settings", first, Instant::now());
         assert_eq!(openings.request("settings", start + LIMIT / 2), None);
-        assert_eq!(openings.overdue("settings", first), Some(Stage::Built), "the first stays watched");
+        assert_eq!(openings.overdue("settings", first).map(|o| o.stage), Some(Stage::Built), "the first stays watched");
         // Once it is overdue, a click may try again.
         assert!(openings.request("settings", start + LIMIT).is_some());
     }
@@ -443,11 +513,11 @@ mod tests {
         let second = openings.request("settings", start + LIMIT).unwrap();
         assert_ne!(first, second);
         // The first one's watcher finds nothing to report: the second is watched.
-        assert_eq!(openings.overdue("settings", first), None);
-        assert_eq!(openings.overdue("settings", second), Some(Stage::Requested));
+        assert_eq!(openings.overdue("settings", first).map(|o| o.stage), None);
+        assert_eq!(openings.overdue("settings", second).map(|o| o.stage), Some(Stage::Requested));
         // Tauri returning the first window does not move the second opening.
-        openings.built("settings", first);
-        assert_eq!(openings.overdue("settings", second), Some(Stage::Requested));
+        openings.built("settings", first, Instant::now());
+        assert_eq!(openings.overdue("settings", second).map(|o| o.stage), Some(Stage::Requested));
     }
 
     #[test]
@@ -455,7 +525,7 @@ mod tests {
         let openings = Openings::default();
         let attempt = openings.request("settings", Instant::now()).unwrap();
         openings.failed("settings", attempt);
-        assert_eq!(openings.overdue("settings", attempt), None);
+        assert_eq!(openings.overdue("settings", attempt).map(|o| o.stage), None);
     }
 
     /// The watcher of an opening that ended does not take the next one for
@@ -465,27 +535,31 @@ mod tests {
         let openings = Openings::default();
         let start = Instant::now();
         let first = openings.request("settings", start).unwrap();
-        openings.built("settings", first);
+        openings.built("settings", first, Instant::now());
         openings.ready("settings");
         openings.closed("settings");
         let second = openings.request("settings", start + LIMIT * 9 / 10).unwrap();
         assert_ne!(first, second);
-        openings.built("settings", second);
-        assert_eq!(openings.overdue("settings", first), None, "the first watcher has nothing to report");
+        openings.built("settings", second, Instant::now());
+        assert_eq!(
+            openings.overdue("settings", first).map(|o| o.stage),
+            None,
+            "the first watcher has nothing to report"
+        );
         // The same after a failed build.
         openings.failed("settings", second);
         let third = openings.request("settings", start + LIMIT).unwrap();
         assert!(third != first && third != second);
-        assert_eq!(openings.overdue("settings", second), None);
+        assert_eq!(openings.overdue("settings", second).map(|o| o.stage), None);
     }
 
     #[test]
     fn a_window_closed_before_its_page_was_ready_is_not_reported() {
         let openings = Openings::default();
         let attempt = openings.request("settings", Instant::now()).unwrap();
-        openings.built("settings", attempt);
+        openings.built("settings", attempt, Instant::now());
         openings.closed("settings");
-        assert_eq!(openings.overdue("settings", attempt), None);
+        assert_eq!(openings.overdue("settings", attempt).map(|o| o.stage), None);
     }
 
     /// The window destroyed to be built again may report its end after the
@@ -495,7 +569,7 @@ mod tests {
         let openings = Openings::default();
         let next = openings.request("settings", Instant::now()).unwrap();
         openings.closed("settings");
-        assert_eq!(openings.overdue("settings", next), Some(Stage::Requested));
+        assert_eq!(openings.overdue("settings", next).map(|o| o.stage), Some(Stage::Requested));
     }
 
     #[test]
@@ -518,7 +592,7 @@ mod tests {
         let start = Instant::now();
         assert!(openings.usable("settings", start), "a window with no opening on record");
         let attempt = openings.request("settings", start).unwrap();
-        openings.built("settings", attempt);
+        openings.built("settings", attempt, Instant::now());
         assert!(openings.usable("settings", start + LIMIT / 2), "still loading");
         assert!(!openings.usable("settings", start + LIMIT), "stopped at built");
         openings.ready("settings");
