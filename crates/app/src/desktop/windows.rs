@@ -489,7 +489,7 @@ pub fn open_settings(app: &AppHandle, section: &str) {
         title: shared(app).strings.get("window.settings").to_string(),
         // The minimum holds against `prevent_overflow` too, so it fits small
         // screens; narrower, the page's controls overlap (#412).
-        configure: |b| b.inner_size(960.0, 680.0).min_inner_size(640.0, 320.0).center().prevent_overflow(),
+        configure: |b| b.inner_size(960.0, 680.0).min_inner_size(640.0, 300.0).center().prevent_overflow(),
     };
     // Asked by the windows a user opens only: the flyout, built hidden at the
     // start, must not make the bridge look at every database then (#365).
