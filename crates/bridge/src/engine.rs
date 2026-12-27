@@ -483,7 +483,10 @@ impl Engine {
     /// The process of `inner` in its `slot`, started when none runs, and
     /// looked after for as long as one runs.
     fn process<'a>(&self, inner: &Arc<Inner>, slot: &'a mut Option<Process>) -> Result<&'a mut Process, String> {
-        let process = inner.process(slot, *lock(&self.shared.handshake))?;
+        // Taken before the start: the lock held through it would have another
+        // engine, chosen meanwhile, wait for this one's.
+        let handshake = *lock(&self.shared.handshake);
+        let process = inner.process(slot, handshake)?;
         if !inner.watched.swap(true, Ordering::SeqCst)
             && let Err(e) = self.watch(inner)
         {

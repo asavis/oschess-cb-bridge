@@ -798,7 +798,8 @@ impl Gate {
 /// An engine replaced while it starts is not used, neither by the analysis
 /// nor by the warm-up that started it, though nothing looked at the file
 /// meanwhile (#410). Nor is one replaced while it takes its hash table again,
-/// which it answers with its next `isready`. Either is sent nothing more.
+/// which it answers with its next `isready`. Either is sent nothing more, and
+/// the one chosen instead does not wait for it.
 #[test]
 fn an_engine_replaced_while_it_gets_ready_is_not_used() {
     let dir = std::env::temp_dir().join(format!("bridge-replaced-{}", std::process::id()));
@@ -817,6 +818,9 @@ fn an_engine_replaced_while_it_gets_ready_is_not_used() {
             let analysis = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
             gate.reached();
             replace(&toml, &engine_line(&chosen));
+            // The chosen one does not wait for it.
+            assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+            assert!(!analysis.is_finished(), "the chosen engine waited for the replaced one ({isready})");
             gate.open();
             assert_eq!(analysis.join().unwrap(), Vec::<String>::new(), "the replaced engine searched ({isready})");
             assert_eq!(gate.readies(), isready, "the replaced engine was set up for the analysis");
