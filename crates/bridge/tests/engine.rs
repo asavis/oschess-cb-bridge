@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -286,8 +286,9 @@ fn an_engine_that_exits_before_it_is_ready_is_reported_with_its_status() {
 
 /// An engine that exits rather than stop when its client leaves, and one that
 /// exits while it waits for the next analysis, are reported with their exit
-/// status, the idle one before the idle limit lets it go; an engine that stops
-/// as asked is not (#342).
+/// status, the idle one before the idle limit lets it go, by the look at it
+/// that comes first (#410) or by the next analysis; an engine that stops as
+/// asked is not (#342).
 #[test]
 fn an_engine_that_ends_when_stopped_or_while_idle_is_reported() {
     faults();
@@ -316,14 +317,25 @@ fn an_engine_that_ends_when_stopped_or_while_idle_is_reported() {
     );
     assert!(raised[0].ends_with("43"), "{raised:?}");
 
-    let idle = format!("idle-{id}");
-    let config = EngineConfig::new(fake_copy(&dir, &idle), Some(1), Some(16));
     // The fake exits 400 ms after its best move, as a loaded machine may
     // delay it, past the 300 ms idle limit this test had, which then ended it
     // as idle, no failure, every time (#355). An idle limit no run reaches
-    // leaves the engine to end on its own whatever the pace; once it has, the
-    // next analysis finds it ended and reports how.
+    // leaves the engine to end on its own whatever the pace.
+    let idle = format!("alone-{id}");
+    let config = EngineConfig::new(fake_copy(&dir, &idle), Some(1), Some(16));
     let (port, bridge) = start(Engine::with_idle(config, Duration::from_secs(3600)));
+    assert_eq!(Analysis::open(port, "moves=f2f3&depth=1").rest().last().unwrap(), BEST);
+    until("nobody asked, and the end is reported", WAIT_LIMIT, || !mine(&idle).is_empty());
+    until("nothing is looked after any more", WAIT_LIMIT, || bridge.app.engine.held() == (None, false));
+    let raised = mine(&idle);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert!(raised[0].starts_with(&format!("the engine {idle} had stopped between analyses: exit")), "{raised:?}");
+
+    // Looked at once an hour: once it has ended, the next analysis finds it so.
+    let idle = format!("idle-{id}");
+    let toml = dir.join("bridge.toml");
+    std::fs::write(&toml, engine_line(&fake_copy(&dir, &idle))).unwrap();
+    let (port, bridge) = start(Engine::following(Arc::new(Watched::new(toml)), Duration::from_secs(3600)));
     let mut a = Analysis::open(port, "moves=f2f3&depth=1&stream=tab1");
     assert_eq!(a.rest().last().unwrap(), BEST);
     until("the engine ends on its own", WAIT_LIMIT, || bridge.app.engine.has_ended());
@@ -353,9 +365,11 @@ fn an_engine_that_ignores_stop_is_replaced() {
 #[test]
 fn a_quiet_search_repeats_its_last_lines() {
     let (port, _bridge) = start(Engine::new(fake()));
+    // From before the first line: a loaded machine may read that one only once
+    // the second has come too.
+    let started = Instant::now();
     let mut a = Analysis::open(port, "moves=b2b3&stream=tab1");
     let first = a.line().unwrap();
-    let started = Instant::now();
     assert_eq!(a.line().unwrap(), first);
     assert!(started.elapsed() >= Duration::from_millis(1500), "{:?}", started.elapsed());
 }
@@ -403,10 +417,33 @@ fn a_silent_engine_fails_its_handshake_at_its_deadline() {
 #[test]
 fn an_idle_engine_ends_its_process() {
     let (port, bridge) = start(Engine::with_idle(fake(), Duration::from_millis(300)));
-    let mut a = Analysis::open(port, "depth=1");
-    assert_eq!(a.rest().last().unwrap(), BEST);
-    assert!(bridge.app.engine.is_running());
+    // It ran, or there were no best move; a loaded machine may see it end at once.
+    assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
     until("the idle engine still runs", WAIT_LIMIT, || !bridge.app.engine.is_running());
+    // Nothing looks after an engine that does not run; the next one is again.
+    assert_eq!(bridge.app.engine.held(), (None, false));
+    assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+    until("the next idle engine still runs", WAIT_LIMIT, || !bridge.app.engine.is_running());
+    assert_eq!(bridge.app.engine.held(), (None, false));
+}
+
+/// An engine nobody uses gives its hash table back and runs on (#410); the next
+/// analysis has the wanted one again, and one that finds it held sets nothing.
+#[test]
+fn an_engine_nobody_uses_gives_its_hash_table_back() {
+    let config = EngineConfig { hash_mb: 64, ..fake() };
+    let (port, bridge) = start(Engine::new(config).resting_after(Duration::from_millis(300)));
+    assert_eq!(bridge.app.engine.held(), (None, false), "nothing runs before the first analysis");
+    // The handshake sets Threads and Hash: two.
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 2));
+    until("the table is held", WAIT_LIMIT, || bridge.app.engine.held() == (Some(16), true));
+    // Given back and set again: four. The threads stay as they were.
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 4));
+    // A warm-up is a use too: it sets the table and lets it go like an analysis.
+    until("the table is held after the second analysis", WAIT_LIMIT, || bridge.app.engine.held().0 == Some(16));
+    assert_eq!(warm(port, "").0, 200);
+    until("the table is held after the warm-up", WAIT_LIMIT, || bridge.app.engine.held().0 == Some(16));
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 8));
 }
 
 #[test]
@@ -734,6 +771,233 @@ fn the_engine_follows_bridge_toml() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An engine told to hold back its answer to the `isready` with this number
+/// (`gated`, `tests/fake-uci`), and what waits for it and lets it go on.
+struct Gate(PathBuf);
+
+impl Gate {
+    fn new(engine: &Path, isready: u32) -> Gate {
+        std::fs::write(engine.with_extension("hold"), isready.to_string()).unwrap();
+        Gate(engine.to_path_buf())
+    }
+
+    fn reached(&self) {
+        until("the engine holds its answer back", WAIT_LIMIT, || self.0.with_extension("asked").exists());
+    }
+
+    fn open(&self) {
+        std::fs::remove_file(self.0.with_extension("hold")).unwrap();
+    }
+
+    /// How many `isready` the engine was sent, one at the end of each set-up.
+    fn readies(&self) -> u32 {
+        std::fs::read_to_string(self.0.with_extension("readies")).unwrap().parse().unwrap()
+    }
+}
+
+/// An engine replaced while it starts is not used, neither by the analysis
+/// nor by the warm-up that started it, though nothing looked at the file
+/// meanwhile (#410). Nor is one replaced while it takes its hash table again,
+/// which it answers with its next `isready`. Either is sent nothing more, and
+/// the one chosen instead does not wait for it.
+#[test]
+fn an_engine_replaced_while_it_gets_ready_is_not_used() {
+    let dir = std::env::temp_dir().join(format!("bridge-replaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = dir.join("bridge.toml");
+    let chosen = fake_copy(&dir, "engine-c");
+    replace(&toml, &engine_line(&chosen));
+    let engine = Engine::following(Arc::new(Watched::new(toml.clone())), Duration::from_secs(3600));
+    let (port, bridge) = start(engine);
+    // The first `isready` is the handshake's, the second the set-up's.
+    for isready in [1, 2] {
+        let program = fake_copy(&dir, &format!("gated-search-{isready}"));
+        let gate = Gate::new(&program, isready);
+        replace(&toml, &engine_line(&program));
+        std::thread::scope(|scope| {
+            let analysis = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+            gate.reached();
+            replace(&toml, &engine_line(&chosen));
+            // The chosen one does not wait for it, for a search or a warm-up.
+            assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+            assert_eq!(warm(port, "hash=32"), (200, r#"{"engine":"ready"}"#.to_string()));
+            assert!(!analysis.is_finished(), "the chosen engine waited for the replaced one ({isready})");
+            gate.open();
+            assert_eq!(analysis.join().unwrap(), Vec::<String>::new(), "the replaced engine searched ({isready})");
+            assert_eq!(gate.readies(), isready, "the replaced engine was set up for the analysis");
+        });
+
+        let program = fake_copy(&dir, &format!("gated-warm-{isready}"));
+        let gate = Gate::new(&program, isready);
+        replace(&toml, &engine_line(&program));
+        std::thread::scope(|scope| {
+            let warmed = scope.spawn(|| warm(port, "hash=64"));
+            gate.reached();
+            replace(&toml, &engine_line(&chosen));
+            assert_eq!(warm(port, "hash=96"), (200, r#"{"engine":"ready"}"#.to_string()));
+            gate.open();
+            assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"busy"}"#.to_string()));
+            assert_eq!(gate.readies(), isready, "the replaced engine was set up for the warm-up");
+        });
+        // The older warm-up left alone what the newer one had set.
+        assert_eq!(bridge.app.engine.held(), (Some(96), true), "{isready}");
+    }
+    let program = fake_copy(&dir, "gated-removed");
+    let gate = Gate::new(&program, 1);
+    replace(&toml, &engine_line(&program));
+    std::thread::scope(|scope| {
+        let warmed = scope.spawn(|| warm(port, "hash=64"));
+        gate.reached();
+        replace(&toml, "port = 39581\n");
+        gate.open();
+        assert_eq!(warmed.join().unwrap().0, 409, "no engine is chosen any more");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An analysis that waits while an engine gives its hash table back does not
+/// start it again when it fails at that and was replaced meanwhile (#410).
+#[test]
+fn a_waiting_analysis_does_not_restart_a_replaced_engine() {
+    let dir = std::env::temp_dir().join(format!("bridge-not-restarted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = dir.join("bridge.toml");
+    let program = fake_copy(&dir, "gated-exit");
+    replace(&toml, &engine_line(&program));
+    // The handshake and the analysis ask first; then the table is given back.
+    let gate = Gate::new(&program, 3);
+    let engine = Engine::from_config_file(Arc::new(Watched::new(toml.clone())));
+    let (port, bridge) = start(engine.resting_after(Duration::from_millis(300)));
+    assert_eq!(Analysis::open(port, "depth=1&hash=64").rest().last().unwrap(), BEST);
+    gate.reached();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+        until("the analysis waits", WAIT_LIMIT, || bridge.app.engine.analyzing(WAIT_LIMIT));
+        // Long enough for it to have taken the old engine; the rest holds without it.
+        std::thread::sleep(Duration::from_millis(200));
+        replace(&toml, "port = 39581\n");
+        gate.open();
+        waiting.join().unwrap();
+    });
+    assert_eq!(gate.readies(), 3, "the replaced engine was started again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Warm-ups that come while one has the engine leave it to that one: each
+/// would else wait for a start that fails and then try its own (#410).
+#[test]
+fn a_warm_up_leaves_the_engine_to_the_one_that_starts_it() {
+    let dir = std::env::temp_dir().join(format!("bridge-warm-ups-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = fake_copy(&dir, "gated-start");
+    let gate = Gate::new(&program, 1);
+    let (port, _bridge) = start(Engine::new(EngineConfig::new(program, Some(1), Some(16))));
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| warm(port, ""));
+        gate.reached();
+        for _ in 0..5 {
+            assert_eq!(warm(port, ""), (200, r#"{"engine":"busy"}"#.to_string()));
+        }
+        gate.open();
+        assert_eq!(first.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A warm-up that comes while the engine gives its hash table back is no less
+/// one: it waits for that, and sets the engine (#410).
+#[test]
+fn a_warm_up_waits_for_the_engine_to_give_its_table_back() {
+    let dir = std::env::temp_dir().join(format!("bridge-gives-back-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = fake_copy(&dir, "gated-rest");
+    // The handshake and the analysis ask first; then the table is given back.
+    let gate = Gate::new(&program, 3);
+    let config = EngineConfig::new(program, Some(1), Some(64));
+    let (port, bridge) = start(Engine::new(config).resting_after(Duration::from_millis(300)));
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 2));
+    gate.reached();
+    std::thread::scope(|scope| {
+        let warmed = scope.spawn(|| warm(port, "hash=96"));
+        // Long enough for the warm-up to come first; the rest holds without it.
+        std::thread::sleep(Duration::from_millis(200));
+        gate.open();
+        assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
+    });
+    until("the table is given back again", WAIT_LIMIT, || bridge.app.engine.held() == (Some(16), true));
+    // Given back, set by the warm-up, given back, set by this analysis: 2 + 4.
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 6));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An idle engine that never gives its table back keeps no request for long:
+/// one warm-up waits for it, any other leaves at once, and all of them leave,
+/// with the analyses, once another engine is chosen or a newer analysis asked
+/// for (#410).
+#[test]
+fn an_engine_stuck_at_rest_keeps_no_request() {
+    let dir = std::env::temp_dir().join(format!("bridge-stuck-at-rest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = dir.join("bridge.toml");
+    let (program, chosen) = (fake_copy(&dir, "gated-stuck"), fake_copy(&dir, "engine-c"));
+    replace(&toml, &engine_line(&program));
+    // The handshake and the analysis ask first; then the table is given back.
+    let gate = Gate::new(&program, 3);
+    let engine = Engine::from_config_file(Arc::new(Watched::new(toml.clone())));
+    let (port, _bridge) = start(engine.resting_after(Duration::from_millis(300)));
+    assert_eq!(Analysis::open(port, "depth=1&hash=64").rest().last().unwrap(), BEST);
+    gate.reached();
+    let busy = (200, r#"{"engine":"busy"}"#.to_string());
+    std::thread::scope(|scope| {
+        let warms: Vec<_> = (0..6).map(|_| scope.spawn(|| warm(port, "hash=96"))).collect();
+        until("all but one warm-up left", WAIT_LIMIT, || warms.iter().filter(|w| w.is_finished()).count() >= 5);
+        assert!(!warms.iter().all(|w| w.is_finished()), "no warm-up waited for the engine");
+        // An analysis comes first: the last warm-up leaves the engine to it.
+        let older = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+        for warmed in warms {
+            assert_eq!(warmed.join().unwrap(), busy);
+        }
+        // A newer one, of the same view, ends the wait of the older.
+        let newer = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+        until("one of the analyses left", WAIT_LIMIT, || older.is_finished() || newer.is_finished());
+        // The chosen engine serves everybody, and nobody waits for the old one.
+        replace(&toml, &engine_line(&chosen));
+        assert_eq!(warm(port, "hash=80"), (200, r#"{"engine":"ready"}"#.to_string()));
+        for analysis in [older, newer] {
+            assert_eq!(analysis.join().unwrap(), Vec::<String>::new());
+        }
+    });
+    assert_eq!(gate.readies(), 3, "the engine was used while it gave its table back");
+    gate.open();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An analysis whose client left while the engine gives its table back leaves
+/// too: it neither fills the table again nor starts an engine that failed at
+/// that (#410).
+#[test]
+fn an_analysis_whose_client_left_does_not_wake_the_engine() {
+    let dir = std::env::temp_dir().join(format!("bridge-client-left-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, held) in [("gated-left", (Some(16), true)), ("gated-exit", (None, false))] {
+        let program = fake_copy(&dir, name);
+        // The handshake and the analysis ask first; then the table is given back.
+        let gate = Gate::new(&program, 3);
+        let config = EngineConfig::new(program, Some(1), Some(64));
+        let (port, bridge) = start(Engine::new(config).resting_after(Duration::from_millis(300)));
+        assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+        gate.reached();
+        let waiting = Analysis::open(port, "hash=512&newgame=1&moves=d2d4");
+        until("the analysis waits", WAIT_LIMIT, || bridge.app.engine.analyzing(WAIT_LIMIT));
+        drop(waiting);
+        until("the analysis leaves", WAIT_LIMIT, || !bridge.app.engine.analyzing(WAIT_LIMIT));
+        gate.open();
+        until("the engine is done with its table", WAIT_LIMIT, || bridge.app.engine.held() == held);
+        assert_eq!(gate.readies(), 3, "the engine was used for a client that left ({name})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The database list and the engine read `bridge.toml` alike (#70), through
 /// the one reader of it a start gives both (#175): a file that cannot be
 /// parsed keeps the databases and the engine read before, and the next good
@@ -747,8 +1011,7 @@ fn a_broken_file_keeps_the_databases_and_the_engine() {
     let file = |engine: &std::path::Path, database: &str| {
         format!("{}databases = ['{}']\n", engine_line(engine), dir.join(database).display())
     };
-    // Each text replaces the file whole: the engine's first read runs in the
-    // background, and must not find a file cut short while it is written.
+    // Each text replaces the file whole, as a person's editor may.
     replace(&toml, &file(&first, "Old.2cbh"));
     let watched = Arc::new(Watched::new(toml.clone()));
     let catalog = Catalog::with_sources(
@@ -771,10 +1034,7 @@ fn a_broken_file_keeps_the_databases_and_the_engine() {
 }
 
 /// A read that fails is tried again even when the file did not change, and a
-/// pipe in the file's place is never read, so nothing waits on it. The
-/// watcher's own thread looks whenever a loaded machine lets it: each change
-/// replaces the file whole, so that whenever it looks, it finds one of the
-/// files the test asserts on.
+/// pipe in the file's place is never read, so nothing waits on it.
 #[cfg(unix)]
 #[test]
 fn a_failed_read_is_tried_again_and_a_pipe_is_never_read() {
@@ -854,12 +1114,12 @@ fn a_warm_up_starts_the_engine_set_as_the_next_analysis_asks() {
 #[test]
 fn a_warm_up_leaves_a_running_analysis_alone() {
     let (port, _bridge) = start(Engine::new(fake()));
-    let mut a = Analysis::open(port, "movetime=800&stream=tab1");
+    // Without a limit: one ends before the warm-up on a loaded machine.
+    let mut a = Analysis::open(port, "stream=tab1");
     assert!(a.line().is_some(), "the analysis runs");
     assert_eq!(warm(port, "hash=64"), (200, r#"{"engine":"busy"}"#.to_string()));
-    let rest = a.rest();
-    assert_eq!(rest.last().unwrap(), BEST, "the analysis went on to its best move");
-    assert_eq!(settings_of(&rest).1, 16, "and kept its hash");
+    let after: Vec<String> = (0..10).map(|_| a.line().expect("the analysis goes on")).collect();
+    assert_eq!(settings_of(&after), (1, 16, 2), "and keeps its hash");
 }
 
 #[test]

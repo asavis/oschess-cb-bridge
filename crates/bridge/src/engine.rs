@@ -1,13 +1,16 @@
 //! The UCI engine the analysis board uses through the bridge (#13, #52).
 //!
 //! One process runs the engine named in `bridge.toml`. It starts with the
-//! first analysis, and ends after [`IDLE`] without one, when it crashes, or
-//! when the bridge stops. It searches one position at a time: a newer analysis
-//! takes it from the running one, which stops. From the browser only the
-//! position, the number of lines, an optional depth or time, and what narrows
-//! a search further (a node limit, a mate search, the moves searched and a new
-//! game, #336) reach the engine, each checked here; `Threads` and `Hash` come
-//! from the configuration unless the analysis names them.
+//! first analysis, gives its hash table back after [`REST`] without one, and
+//! ends after [`IDLE`] without one, when it crashes, or when the bridge stops.
+//! An engine that does not run costs nothing: no thread looks after it (#410).
+//!
+//! It searches one position at a time: a newer analysis takes it from the
+//! running one, which stops. From the browser only the position, the number of
+//! lines, an optional depth or time, and what narrows a search further (a node
+//! limit, a mate search, the moves searched and a new game, #336) reach the
+//! engine, each checked here; `Threads` and `Hash` come from the configuration
+//! unless the analysis names them.
 //! The process and the UCI it speaks are in `engine/uci.rs`; what this
 //! computer allows the engine comes from [`crate::machine`].
 
@@ -17,9 +20,9 @@ pub use crate::machine::{Limits, limits};
 pub use uci::HANDSHAKE;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use chesscore::{Board, Move, Piece, Square};
@@ -32,8 +35,13 @@ use crate::sync::lock;
 
 use uci::{NotStarted, Pacer, Process, bestmove, info_json};
 
-/// How often an engine that follows `bridge.toml` looks at the file.
-pub const CONFIG_POLL: Duration = Duration::from_secs(1);
+/// How often a running engine is looked after: whether `bridge.toml` names
+/// another one, and how long it has sat unused.
+pub const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How long the engine may sit unused before it gives its hash table back,
+/// 512 MB by default and most of what it holds (#410). Taking it again costs
+/// the next analysis a tenth of a second; a new process costs it six times that.
+pub const REST: Duration = Duration::from_secs(60);
 /// How long the engine may sit unused before its process ends.
 pub const IDLE: Duration = Duration::from_secs(600);
 /// The most lines the browser may ask for.
@@ -336,6 +344,9 @@ pub struct Engine {
 }
 
 struct Shared {
+    /// [`LOOK_EVERY`], [`REST`] and [`IDLE`] unless a test sets them.
+    every: Duration,
+    rest: Duration,
     idle: Duration,
     /// How long a new process may take to answer `uci` with `uciok`
     /// ([`Engine::set_handshake`]).
@@ -347,6 +358,9 @@ struct Shared {
     /// The analyses running now, and when the newest began (#61).
     analyses: AtomicUsize,
     began: Mutex<Option<Instant>>,
+    /// How many analyses were asked for and warm-ups got the engine, by which
+    /// a warm-up that waited sees whether a newer request came first (#410).
+    uses: AtomicU64,
 }
 
 /// Counts an analysis while it runs.
@@ -368,7 +382,6 @@ struct Current {
 
 struct Inner {
     config: EngineConfig,
-    idle: Duration,
     /// The ticket of the newest analysis; a running one that sees a newer
     /// ticket stops.
     turn: AtomicU64,
@@ -377,32 +390,69 @@ struct Inner {
     /// The engine's own name, once it has said it.
     name: Mutex<Option<String>>,
     slot: Mutex<Option<Process>>,
+    /// Whether a thread looks after the process in `slot`; changed only while
+    /// `slot` is held.
+    watched: AtomicBool,
+    /// Whether a warm-up holds `slot`, or waits for it.
+    warming: AtomicBool,
+}
+
+/// The one warm-up an engine has at a time, until it is dropped.
+struct Warming<'a>(&'a AtomicBool);
+
+impl Warming<'_> {
+    /// Nothing while another warm-up has or awaits the engine.
+    fn of(inner: &Inner) -> Option<Warming<'_>> {
+        (!inner.warming.swap(true, Ordering::SeqCst)).then(|| Warming(&inner.warming))
+    }
+}
+
+impl Drop for Warming<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Engine {
     pub fn none() -> Self {
-        Self::fixed(None, IDLE)
+        Self::fixed(None, LOOK_EVERY, REST, IDLE)
     }
 
     pub fn new(config: EngineConfig) -> Self {
-        Self::fixed(Some(config), IDLE)
+        Self::fixed(Some(config), LOOK_EVERY, REST, IDLE)
     }
 
     /// [`Engine::new`] whose process ends after `idle` without an analysis (tests).
     pub fn with_idle(config: EngineConfig, idle: Duration) -> Self {
-        Self::fixed(Some(config), idle)
+        Self::fixed(Some(config), Self::often(idle), idle, idle)
     }
 
-    fn fixed(config: Option<EngineConfig>, idle: Duration) -> Self {
-        let inner = config.clone().map(|c| Inner::start(c, idle));
+    /// The engine, which nobody uses yet, giving its hash table back after
+    /// `rest` without an analysis (tests).
+    pub fn resting_after(mut self, rest: Duration) -> Self {
+        let shared = Arc::get_mut(&mut self.shared).expect("an engine nobody uses yet");
+        (shared.every, shared.rest) = (Self::often(rest), rest);
+        self
+    }
+
+    /// How often to look for what happens `after` a test's short time.
+    fn often(after: Duration) -> Duration {
+        (after / 4).clamp(Duration::from_millis(20), LOOK_EVERY)
+    }
+
+    fn fixed(config: Option<EngineConfig>, every: Duration, rest: Duration, idle: Duration) -> Self {
+        let inner = config.clone().map(Inner::new);
         let current = Current { config, inner, ..Current::default() };
         let shared = Shared {
+            every,
+            rest,
             idle,
             handshake: Mutex::new(HANDSHAKE),
             file: None,
             current: Mutex::new(current),
             analyses: AtomicUsize::new(0),
             began: Mutex::new(None),
+            uses: AtomicU64::new(0),
         };
         Engine { shared: Arc::new(shared) }
     }
@@ -410,38 +460,69 @@ impl Engine {
     /// The engine the `bridge.toml` `file` names, read again whenever the
     /// file changes, as `config::Watched` reads it: a file that cannot be read
     /// or parsed keeps the engine it named before, and no file is the defaults,
-    /// no engine. The file is looked at every [`CONFIG_POLL`] as well, so a
-    /// changed engine stops the running search at once, not at the next call.
+    /// no engine. While the engine's process runs, the file is looked at every
+    /// [`LOOK_EVERY`] as well, so a changed engine stops the running search at
+    /// once, not at the next call.
     pub fn from_config_file(file: Arc<crate::config::Watched>) -> Self {
-        Self::following(file, CONFIG_POLL)
+        Self::following(file, LOOK_EVERY)
     }
 
-    /// [`Engine::from_config_file`] looking at the file every `poll` (tests).
-    pub fn following(file: Arc<crate::config::Watched>, poll: Duration) -> Self {
+    /// [`Engine::from_config_file`] looking at the file `every` so often (tests).
+    pub fn following(file: Arc<crate::config::Watched>, every: Duration) -> Self {
         let shared = Shared {
+            every,
+            rest: REST,
             idle: IDLE,
             handshake: Mutex::new(HANDSHAKE),
             file: Some(file),
             current: Mutex::default(),
             analyses: AtomicUsize::new(0),
             began: Mutex::new(None),
+            uses: AtomicU64::new(0),
         };
         let engine = Engine { shared: Arc::new(shared) };
         engine.current();
-        let watched = Arc::downgrade(&engine.shared);
-        let watching = std::thread::Builder::new()
-            .name("bridge-engine-config".into())
-            .stack_size(crate::THREAD_STACK)
-            .spawn(move || {
-                while let Some(shared) = watched.upgrade() {
-                    Engine { shared }.current();
-                    std::thread::sleep(poll);
-                }
-            });
-        if let Err(e) = watching {
-            crate::fault!("the engine's settings are not watched: no thread: {e}");
-        }
         engine
+    }
+
+    /// The process of `inner` in its `slot`, started when none runs, and
+    /// looked after for as long as one runs.
+    fn process<'a>(&self, inner: &Arc<Inner>, slot: &'a mut Option<Process>) -> Result<&'a mut Process, String> {
+        // Taken before the start: the lock held through it would have another
+        // engine, chosen meanwhile, wait for this one's.
+        let handshake = *lock(&self.shared.handshake);
+        let process = inner.process(slot, handshake)?;
+        if !inner.watched.swap(true, Ordering::SeqCst)
+            && let Err(e) = self.watch(inner)
+        {
+            inner.watched.store(false, Ordering::SeqCst);
+            crate::fault!("a running engine is not looked after: no thread: {e}");
+        }
+        Ok(process)
+    }
+
+    /// Looks after the process of `inner` until it runs no more: a changed
+    /// `bridge.toml` replaces the engine, and one that sits unused is let go
+    /// ([`Inner::let_go`]).
+    fn watch(&self, inner: &Arc<Inner>) -> std::io::Result<()> {
+        let (shared, inner) = (Arc::downgrade(&self.shared), Arc::downgrade(inner));
+        let every = self.shared.every;
+        let look = move || {
+            loop {
+                std::thread::sleep(every);
+                let (Some(shared), Some(inner)) = (shared.upgrade(), inner.upgrade()) else { return };
+                let (rest, idle) = (shared.rest, shared.idle);
+                // A replaced engine ends once its last user lets it go.
+                if !(Engine { shared }).is_current(&inner) || !inner.let_go(rest, idle) {
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("bridge-engine-watch".into())
+            .stack_size(crate::THREAD_STACK)
+            .spawn(look)
+            .map(drop)
     }
 
     /// The engine now, after reading the configuration again if it changed.
@@ -458,7 +539,7 @@ impl Engine {
                     if let Some(old) = current.inner.take() {
                         old.turn.fetch_add(1, Ordering::SeqCst);
                     }
-                    current.inner = next.clone().map(|c| Inner::start(c, self.shared.idle));
+                    current.inner = next.clone().map(Inner::new);
                     current.config = next;
                 }
             }
@@ -521,12 +602,21 @@ impl Engine {
         self.current().is_some_and(|i| i.slot.try_lock().is_ok_and(|mut s| s.as_mut().is_some_and(|p| !p.alive())))
     }
 
+    /// The hash table the engine's process holds, in MB, and whether the
+    /// process is looked after (tests).
+    pub fn held(&self) -> (Option<u32>, bool) {
+        let Some(inner) = self.current() else { return (None, false) };
+        let slot = lock(&inner.slot);
+        (slot.as_ref().map(Process::hash_mb), inner.watched.load(Ordering::SeqCst))
+    }
+
     /// Runs `search` and writes its lines to `sink` until it ends, the client
     /// leaves, or a newer analysis takes the engine. `stream` names the
     /// client's view: a newer analysis from another one ends this one with
     /// `{"superseded":true}`, one from the same view ends it without a line.
     pub fn analyze(&self, search: &Search, stream: &str, sink: &mut dyn Sink) {
         self.shared.analyses.fetch_add(1, Ordering::SeqCst);
+        self.shared.uses.fetch_add(1, Ordering::SeqCst);
         *lock(&self.shared.began) = Some(Instant::now());
         let _running = Running(&self.shared);
         let Some(inner) = self.current() else {
@@ -536,20 +626,30 @@ impl Engine {
         // The view first: the running search reads it once it sees the newer ticket.
         *lock(&inner.newest_stream) = stream.to_string();
         let ticket = inner.turn.fetch_add(1, Ordering::SeqCst) + 1;
-        // Waits while the running search stops.
-        let mut slot = lock(&inner.slot);
-        if inner.turn.load(Ordering::SeqCst) != ticket {
+        // Another engine may be chosen, a newer analysis asked for, or the
+        // client gone, while this one waits, while the engine starts, and while
+        // it is set up: then this engine is not started and gets nothing more.
+        let wanted = |sink: &mut dyn Sink| {
+            self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket && !sink.gone()
+        };
+        // Waits while the running search stops, or the idle engine gives its
+        // hash table back.
+        let Some(mut slot) = inner.take(&mut |_| wanted(sink)) else {
             inner.superseded(stream, sink);
             return;
-        }
-        let process = match inner.process(&mut slot, *lock(&self.shared.handshake)) {
+        };
+        let process = match self.process(&inner, &mut slot) {
+            _ if !wanted(sink) => {
+                inner.superseded(stream, sink);
+                return;
+            }
             Ok(p) => p,
             Err(e) => {
                 let _ = sink.line(&error_line("engine_failed", &e));
                 return;
             }
         };
-        let outcome = inner.run(process, search, ticket, stream, sink);
+        let outcome = inner.run(process, search, ticket, &wanted, stream, sink);
         process.used = Instant::now();
         if outcome == Outcome::Lost {
             *slot = None;
@@ -558,25 +658,48 @@ impl Engine {
 
     /// Starts the engine's process when none runs, with the threads and hash
     /// of `search` set and the engine ready, so that an analysis asking for
-    /// the same only searches (#110). An analysis running now has the engine:
-    /// nothing is sent to it. A warm-up counts as use for the idle timer.
+    /// the same only searches (#110). An analysis or another warm-up running
+    /// now has the engine: nothing is sent to it. While it gives its hash table
+    /// back nobody has it, and the warm-up waits for that. An engine replaced
+    /// meanwhile is not warmed, and neither is the one chosen instead, which a
+    /// newer request may have set up (#410). A warm-up counts as use for the
+    /// idle timer.
     pub fn warm(&self, search: &Search) -> Warmed {
+        let uses = self.shared.uses.load(Ordering::SeqCst);
         let Some(inner) = self.current() else { return Warmed::NoEngine };
-        let Ok(mut slot) = inner.slot.try_lock() else { return Warmed::Busy };
-        let p = match inner.process(&mut slot, *lock(&self.shared.handshake)) {
-            Ok(p) => p,
+        let Some(_warming) = Warming::of(&inner) else { return Warmed::Busy };
+        // Another engine may be chosen while this one waits, while the engine
+        // starts, and while it is set up. A newer request that used the engine
+        // while this one waited set it up, and one that has it now is left alone.
+        let mut wanted = |free: bool| {
+            self.is_current(&inner)
+                && self.shared.uses.load(Ordering::SeqCst) == uses
+                && (free || self.shared.analyses.load(Ordering::SeqCst) == 0)
+        };
+        let Some(mut slot) = inner.take(&mut wanted) else { return self.replaced() };
+        self.shared.uses.fetch_add(1, Ordering::SeqCst);
+        let ready = match self.process(&inner, &mut slot) {
+            _ if !self.is_current(&inner) => return self.replaced(),
+            Ok(p) => warms(p, &inner.config, search),
             Err(e) => return Warmed::Failed(e),
         };
-        let threads = search.threads.unwrap_or(inner.config.threads);
-        let hash_mb = search.hash_mb.unwrap_or(inner.config.hash_mb);
-        if !p.sync(threads, hash_mb, None).unwrap_or(false) {
-            let ended = p.ended();
-            crate::fault!("the engine {} did not get ready for a warm-up: {ended}", p.program);
-            *slot = None;
-            return Warmed::Failed("the engine did not say it is ready".into());
+        if !self.is_current(&inner) {
+            return self.replaced();
         }
-        p.used = Instant::now();
-        Warmed::Ready
+        if ready {
+            return Warmed::Ready;
+        }
+        *slot = None;
+        Warmed::Failed("the engine did not say it is ready".into())
+    }
+
+    /// What a warm-up answers whose engine was replaced or is used.
+    fn replaced(&self) -> Warmed {
+        if self.is_configured() { Warmed::Busy } else { Warmed::NoEngine }
+    }
+
+    fn is_current(&self, inner: &Arc<Inner>) -> bool {
+        self.current().is_some_and(|now| Arc::ptr_eq(&now, inner))
     }
 }
 
@@ -586,7 +709,8 @@ pub enum Warmed {
     /// The engine's process runs, set to the threads and hash asked for, and
     /// said it is ready.
     Ready,
-    /// An analysis has the engine: nothing was sent.
+    /// An analysis or another warm-up has the engine, or another engine was
+    /// chosen meanwhile: that one was not set up.
     Busy,
     NoEngine,
     /// The process could not start or did not say it is ready.
@@ -602,31 +726,16 @@ enum Outcome {
 }
 
 impl Inner {
-    fn start(config: EngineConfig, idle: Duration) -> Arc<Inner> {
-        let inner = Arc::new(Inner {
+    fn new(config: EngineConfig) -> Arc<Inner> {
+        Arc::new(Inner {
             config,
-            idle,
             turn: AtomicU64::new(0),
             newest_stream: Mutex::new(String::new()),
             name: Mutex::new(None),
             slot: Mutex::new(None),
-        });
-        let reaper = Arc::downgrade(&inner);
-        let every = (idle / 4).clamp(Duration::from_millis(20), Duration::from_secs(30));
-        let reaping = std::thread::Builder::new()
-            .name("bridge-engine-idle".into())
-            .stack_size(crate::THREAD_STACK)
-            .spawn(move || {
-                while let Some(inner) = reaper.upgrade() {
-                    inner.end_if_idle();
-                    drop(inner);
-                    std::thread::sleep(every);
-                }
-            });
-        if let Err(e) = reaping {
-            crate::fault!("an idle engine is not ended: no thread: {e}");
-        }
-        inner
+            watched: AtomicBool::new(false),
+            warming: AtomicBool::new(false),
+        })
     }
 
     /// The engine's process in `slot`: the one running, else a new one, which
@@ -663,18 +772,61 @@ impl Inner {
         }
     }
 
-    fn end_if_idle(&self) {
-        let Ok(mut slot) = self.slot.try_lock() else { return };
-        if let Some(p) = slot.as_mut()
-            && p.used.elapsed() >= self.idle
-        {
-            // An engine that ended on its own is reported before it is let go.
-            ended_while_idle(p);
-            *slot = None;
+    /// The slot, unless somebody has it.
+    fn free(&self) -> Option<MutexGuard<'_, Option<Process>>> {
+        match self.slot.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(slot)) => Some(slot.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         }
     }
 
-    fn run(&self, p: &mut Process, search: &Search, ticket: u64, stream: &str, sink: &mut dyn Sink) -> Outcome {
+    /// The slot, once nobody has it. Nothing once `wanted`, which is told
+    /// whether the slot is free, says no: whoever has it may wait long for an
+    /// engine that says nothing, and a request that is no longer wanted must
+    /// not keep its connection for that (#410).
+    fn take(&self, wanted: &mut dyn FnMut(bool) -> bool) -> Option<MutexGuard<'_, Option<Process>>> {
+        loop {
+            // Asked with the slot in hand, so that nothing comes in between.
+            let slot = self.free();
+            if !wanted(slot.is_some()) {
+                return None;
+            }
+            if slot.is_some() {
+                return slot;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets go of what a process nobody uses holds: its hash table after
+    /// `rest`, and the process after `idle` or once it has ended on its own.
+    /// Whether one still runs, to be looked after further.
+    fn let_go(&self, rest: Duration, idle: Duration) -> bool {
+        // An analysis has the process.
+        let Some(mut slot) = self.free() else { return true };
+        if let Some(p) = slot.as_mut() {
+            let unused = p.used.elapsed();
+            if ended_while_idle(p) || unused >= idle || (unused >= rest && !rests(p)) {
+                *slot = None;
+            }
+        }
+        if slot.is_none() {
+            self.watched.store(false, Ordering::SeqCst);
+        }
+        slot.is_some()
+    }
+
+    /// Runs `search` in `p`, when it is still `wanted` once `p` is set up.
+    fn run(
+        &self,
+        p: &mut Process,
+        search: &Search,
+        ticket: u64,
+        wanted: &dyn Fn(&mut dyn Sink) -> bool,
+        stream: &str,
+        sink: &mut dyn Sink,
+    ) -> Outcome {
         let exited = |p: &mut Process, sink: &mut dyn Sink, when: &str| {
             let ended = p.ended();
             crate::fault!("the engine {} stopped {when}: {ended}", p.program);
@@ -685,6 +837,10 @@ impl Inner {
         let hash_mb = search.hash_mb.unwrap_or(self.config.hash_mb);
         if !p.sync(threads, hash_mb, Some(search)).unwrap_or(false) {
             return exited(p, sink, "before an analysis, not ready");
+        }
+        if !wanted(sink) {
+            self.superseded(stream, sink);
+            return Outcome::Kept;
         }
         if let Some(acknowledgement) = search.acknowledgement() {
             let _ = sink.line(&acknowledgement);
@@ -722,6 +878,20 @@ impl Inner {
     }
 }
 
+/// Sets `p` as `search` asks, for a warm-up (#110), which counts as a use;
+/// whether it is ready. One that is not is reported with how it ended.
+fn warms(p: &mut Process, config: &EngineConfig, search: &Search) -> bool {
+    let threads = search.threads.unwrap_or(config.threads);
+    let hash_mb = search.hash_mb.unwrap_or(config.hash_mb);
+    if !p.sync(threads, hash_mb, None).unwrap_or(false) {
+        let ended = p.ended();
+        crate::fault!("the engine {} did not get ready for a warm-up: {ended}", p.program);
+        return false;
+    }
+    p.used = Instant::now();
+    true
+}
+
 /// Whether `p`'s process ended on its own while it waited for an analysis,
 /// which is reported with how it ended (#342).
 fn ended_while_idle(p: &mut Process) -> bool {
@@ -731,6 +901,17 @@ fn ended_while_idle(p: &mut Process) -> bool {
     let ended = p.ended();
     crate::fault!("the engine {} had stopped between analyses: {ended}", p.program);
     true
+}
+
+/// Has `p`, which nobody uses, give its hash table back; whether it answers.
+/// One that does not is reported with how it ended.
+fn rests(p: &mut Process) -> bool {
+    let rested = p.rest().unwrap_or(false);
+    if !rested {
+        let ended = p.ended();
+        crate::fault!("the engine {} did not give its hash table back: {ended}", p.program);
+    }
+    rested
 }
 
 /// Stops `p`'s search `when` it is no longer wanted. An engine that does not

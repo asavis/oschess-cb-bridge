@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::http::Sink;
 use crate::json::{self, Obj};
 
-use super::{EngineConfig, MAX_MULTIPV, Outcome, Search, file_stem};
+use super::{EngineConfig, MAX_MULTIPV, MIN_HASH_MB, Outcome, Search, file_stem};
 
 /// How long the engine may take to answer `uci` with `uciok`, unless
 /// [`super::Engine::set_handshake`] sets another.
@@ -227,6 +227,20 @@ impl Process {
             (self.threads, self.hash_mb, self.multipv) = (threads, hash_mb, multipv);
         }
         Ok(ready)
+    }
+
+    /// The hash table the engine was last set to, in MB.
+    pub(super) fn hash_mb(&self) -> u32 {
+        self.hash_mb
+    }
+
+    /// Has the engine give its hash table back, down to the smallest one; the
+    /// next [`sync`](Self::sync) sets the wanted one again. Whether it is ready.
+    pub(super) fn rest(&mut self) -> io::Result<bool> {
+        if self.hash_mb <= MIN_HASH_MB {
+            return Ok(true);
+        }
+        self.sync(self.threads, MIN_HASH_MB, None)
     }
 
     pub(super) fn send(&mut self, command: &str) -> io::Result<()> {

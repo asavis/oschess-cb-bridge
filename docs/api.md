@@ -1381,7 +1381,7 @@ defaults, no engine.
 | `nodes` | Search at most this many nodes, 1 to 1000000000, then name the best move. With `depth`, `movetime` or `mate`, the first limit reached ends the search. |
 | `mate` | Search for a mate in at most this many moves, 1 to 99 (`go mate`). The search ends when it finds one; one that finds none ends at `nodes`, `depth` or `movetime`, and without them goes on until the client closes the connection. |
 | `searchmoves` | Search only these UCI moves, separated by spaces, 1 to 256, each legal in the position after `moves`; castling as for `moves`. The lines then rank only them. A list naming no move is `400`, never a search of every move. |
-| `newgame` | `1` tells the engine a new game starts (`ucinewgame`) before the position, which clears its table; `0`, as without it, keeps the table, so the positions of one game share it. |
+| `newgame` | `1` tells the engine a new game starts (`ucinewgame`) before the position, which clears its table; `0`, as without it, keeps the table, so the positions of one game share it, until an engine left unused gives it back. |
 | `stream` | The client's view, at most 64 letters, digits, `-` and `_`, for example one browser tab. |
 | `threads` | The engine's `Threads`, 1 to `engine.threads.max` of `GET /v1/status`; the default there without it. |
 | `hash` | The engine's `Hash` in MB, 16 to `engine.hash.max`; the default there without it. |
@@ -1431,8 +1431,13 @@ body: one JSON object per line, until the search ends.
   not be started or is not a UCI engine.
 
 `EventSource` cannot send the `Authorization` header, so a client reads the
-body from `fetch` as a stream. The engine runs at below-normal priority, starts
-with the first request and ends after ten minutes without one.
+body from `fetch` as a stream. The engine runs at below-normal priority and
+starts with the first request. After a minute without one a hash table above
+16 MB is reduced to 16 MB, which gives back most of the memory the engine holds.
+The next analysis sets the size it asks for again, with an empty table; that
+took a tenth of a second for 512 MB on the machine it was measured on. A table
+of 16 MB or less is left as it is: only `newgame=1` promises an empty one. After
+ten minutes without a request the engine ends.
 
 ### `GET /v1/engine/warm`
 
@@ -1455,13 +1460,15 @@ engine is ready:
 {"engine":"ready"}
 ```
 
-An analysis with the same `threads` and `hash` then sends neither and only
-searches. While an analysis runs, the engine is left to it and the answer is
-`{"engine":"busy"}`. A warm-up counts as use: the ten minutes start again from
-it. Bad `threads` or `hash` are `400 bad_request`, as for `analyze`; without
-an engine the answer is `409 no_engine`, and an engine that cannot be started
-or is not ready is `502 engine_failed`. A client ignores the answer: an older
-bridge without this route answers `404`.
+An analysis with the same `threads` and `hash` within a minute then sends
+neither and only searches; a later one sets a `hash` above 16 MB again. While an
+analysis or another warm-up runs, the engine is left to it and the answer is
+`{"engine":"busy"}`, as it is when another engine is chosen before this one is
+ready. A warm-up counts as use: the minute and the ten minutes start again from
+it. Bad `threads` or `hash` are `400 bad_request`, as for `analyze`; without an
+engine the answer is `409 no_engine`, and an engine that cannot be started or is
+not ready is `502 engine_failed`. A client ignores the answer: an older bridge
+without this route answers `404`.
 
 ## Pairing
 
