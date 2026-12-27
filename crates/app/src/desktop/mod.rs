@@ -27,15 +27,10 @@ use crate::busy::BUSY;
 use crate::channel::Channel;
 use crate::diagnostics;
 use crate::i18n::Strings;
+use crate::launch::{self, AUTOSTART_ARG};
 use crate::reports::{Kind, Report};
 use crate::status::{Asked, IDLE_TICK, Pace, Problem, TICK, View};
 use server::Shared;
-
-/// The argument the Run key starts the app with. Nothing reads it: a start at
-/// sign-in runs as a start by hand does, and the Store's startup task passes
-/// none. It stays because the Run values already written carry it, so that a
-/// version that needs to tell the two starts apart still can.
-const AUTOSTART_ARG: &str = "--autostart";
 
 /// The channel, asked of Windows once.
 static CHANNEL: OnceLock<Channel> = OnceLock::new();
@@ -53,9 +48,10 @@ pub fn run() {
     let context = tauri::generate_context!();
     let mut builder = tauri::Builder::default()
         // First: a second start hands over to this one and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // A second start before this one finished starting has nothing to open yet.
-            if app.try_state::<Arc<Shared>>().is_some() {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A second start before this one finished starting has nothing to
+            // open yet, and one by Windows opens nothing (#408).
+            if app.try_state::<Arc<Shared>>().is_some() && !launch::by_argument(&args) {
                 commands::open_oschess_now(app);
             }
         }))
@@ -128,6 +124,17 @@ pub fn run() {
             }
             if started.pair {
                 commands::open_pairing_now(app.handle());
+            }
+            // Before the updater's start, which removes the note of an install.
+            let arguments: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+            let start = launch::Start {
+                arguments: &arguments,
+                activation: channel().is_store().then(package::activation),
+                after_update: shared.dir().is_ok_and(|dir| crate::updates::after_install(&dir)),
+                shows: started.first_run || started.pair,
+            };
+            if launch::opens_flyout(start) {
+                windows::open_flyout(app.handle());
             }
             watch(app.handle().clone(), shared);
             watchdog::start(app.handle());

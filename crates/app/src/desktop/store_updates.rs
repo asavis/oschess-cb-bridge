@@ -29,6 +29,7 @@ use super::shared;
 use super::system::wide;
 use super::updater::report;
 use crate::channel::STORE_PAGE;
+use crate::launch::AUTOSTART_ARG;
 use crate::updates::{self, Phase, StoreCalls, StoreOutcome, StoreStep};
 use bridge::sync::lock;
 
@@ -44,13 +45,17 @@ fn text(e: windows::core::Error) -> String {
     e.to_string()
 }
 
-/// Asks Windows to start the bridge again after it closes it for an install.
+/// Asks Windows to start the bridge again after it closes it for an install,
+/// with the argument of a start by Windows (#408).
 fn register_restart() -> Result<(), String> {
+    let argument = wide(AUTOSTART_ARG);
     // Windows' own call, not the Store's or the network's: a failure is reported (#342).
-    unsafe { RegisterApplicationRestart(PCWSTR::null(), REGISTER_APPLICATION_RESTART_FLAGS(0)) }.map_err(|e| {
-        bridge::fault!("the restart after an install cannot be registered: {e}");
-        text(e)
-    })
+    unsafe { RegisterApplicationRestart(PCWSTR(argument.as_ptr()), REGISTER_APPLICATION_RESTART_FLAGS(0)) }.map_err(
+        |e| {
+            bridge::fault!("the restart after an install cannot be registered: {e}");
+            text(e)
+        },
+    )
 }
 
 /// Waits until a Store install would lose no work and Windows would start the

@@ -337,6 +337,13 @@ fn write_note(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     })
 }
 
+/// Whether the last run ended in an install: the installer or Windows made
+/// this start, not a person (#408). [`updated`] removes the notes, so ask
+/// before it.
+pub fn after_install(dir: &Path) -> bool {
+    [NOTE, FROM].iter().any(|name| dir.join(name).is_file())
+}
+
 /// Removes the notes, after an install that did not take place.
 pub fn forget(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(NOTE));
@@ -646,6 +653,25 @@ mod tests {
 
     /// A note that cannot be written fails with an error the updater logs as
     /// it is: it names the note, and neither its folder nor any above it.
+    /// The start after an install is told apart (#408) until the notes are read.
+    #[test]
+    fn a_start_after_an_install_is_known_by_its_note() {
+        let dir = std::env::temp_dir().join(format!("bridge-app-after-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!after_install(&dir));
+        for write in [note, note_from] {
+            write(&dir, "1.2.3").unwrap();
+            assert!(after_install(&dir));
+            updated(&dir, "1.2.3");
+            assert!(!after_install(&dir), "a later start is not after the install");
+        }
+        note(&dir, "1.2.4").unwrap();
+        forget(&dir);
+        assert!(!after_install(&dir), "the install did not take place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_note_that_fails_names_no_folder() {
         let top = std::env::temp_dir().join(format!("bridge-app-note-{}", std::process::id()));

@@ -47,8 +47,8 @@ struct Running {
 /// Where the flyout opens and when it last closed.
 #[derive(Default)]
 pub struct Flyout {
-    /// The tray icon's rectangle at the last click, in physical pixels:
-    /// x, y, width, height.
+    /// The tray icon's rectangle at the last click, or as the flyout of a
+    /// start by hand showed (#408), in physical pixels: x, y, width, height.
     pub anchor: Option<(f64, f64, f64, f64)>,
     /// When the flyout last hid because it lost the focus. A click on the
     /// tray mark takes the focus first, so that click must not reopen it.

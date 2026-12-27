@@ -19,11 +19,12 @@ pub use uci::HANDSHAKE;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chesscore::{Board, Move, Piece, Square};
 
+use crate::engines::{self, Roots};
 use crate::http::Sink;
 use crate::json::{self, Obj};
 use crate::machine;
@@ -365,6 +366,8 @@ struct Inner {
     newest_stream: Mutex<String>,
     /// The engine's own name, once it has said it.
     name: Mutex<Option<String>>,
+    /// Its name until then, looked up once ([`Inner::listed_name`]).
+    listed: OnceLock<String>,
     slot: Mutex<Option<Process>>,
 }
 
@@ -464,11 +467,11 @@ impl Engine {
     }
 
     /// The engine's name for `/v1/status`: what it said in the handshake,
-    /// else its file's name; `None` without an engine.
+    /// else the one the settings list it under; `None` without an engine.
     pub fn name(&self) -> Option<String> {
         let inner = self.current()?;
         let said = lock(&inner.name).clone();
-        Some(said.unwrap_or_else(|| file_stem(&inner.config.program)))
+        Some(said.unwrap_or_else(|| inner.listed_name().to_string()))
     }
 
     /// The configured `Threads` and `Hash` for `/v1/status`, which an analysis
@@ -582,6 +585,12 @@ enum Outcome {
 }
 
 impl Inner {
+    /// The name the settings list the engine under (#407). Finding it reads
+    /// folders, so it is looked up once.
+    fn listed_name(&self) -> &str {
+        self.listed.get_or_init(|| engines::name_at(&self.config.program, &Roots::system()))
+    }
+
     fn start(config: EngineConfig, idle: Duration) -> Arc<Inner> {
         let inner = Arc::new(Inner {
             config,
@@ -589,6 +598,7 @@ impl Inner {
             turn: AtomicU64::new(0),
             newest_stream: Mutex::new(String::new()),
             name: Mutex::new(None),
+            listed: OnceLock::new(),
             slot: Mutex::new(None),
         });
         let reaper = Arc::downgrade(&inner);

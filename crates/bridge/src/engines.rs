@@ -63,8 +63,8 @@ const MAX_FOUND: usize = 100;
 pub fn find(roots: &Roots) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     let mut add = |f: Found| {
-        let key = std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
-        let known = found.iter().any(|g| std::fs::canonicalize(&g.path).unwrap_or_else(|_| g.path.clone()) == key);
+        let key = canonical(&f.path);
+        let known = found.iter().any(|g| canonical(&g.path) == key);
         if !known && found.len() < MAX_FOUND && f.path.is_file() {
             found.push(f);
         }
@@ -115,6 +115,22 @@ pub fn find(roots: &Roots) -> Vec<Found> {
         }
     }
     found
+}
+
+/// The name of the engine at `path` before it says its own (#407): the one
+/// [`find`] lists it under, else its file's. Of `roots` the bridge's own
+/// folder is not needed, as a build it installed stands three levels below it.
+pub fn name_at(path: &Path, roots: &Roots) -> String {
+    let roots = Roots { bridge_data: path.ancestors().nth(3).map(Path::to_path_buf), ..roots.clone() };
+    let key = canonical(path);
+    match find(&roots).into_iter().find(|f| canonical(&f.path) == key) {
+        Some(listed) => listed.name,
+        None => path.file_stem().map_or_else(|| "engine".into(), |s| s.to_string_lossy().into_owned()),
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The files directly in `folder`, sorted; none when it cannot be read.
@@ -222,10 +238,36 @@ mod tests {
         }
     }
 
+    /// The text of a `.uci` file that names the engine `file`.
+    fn uci(name: &str, file: &Path) -> String {
+        format!("[ENGINE]\r\nName={name}\r\nAuthor=x\r\nFilename={}\r\n[OPTIONS]\r\nHash=64\r\n", file.display())
+    }
+
     impl Drop for Tree {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// An engine that has not run yet is named as the settings list it (#407).
+    #[test]
+    fn an_engine_is_named_as_the_list_names_it() {
+        let t = Tree::new("name-at");
+        let roots = Roots {
+            app_data: Some(t.0.join("AppData")),
+            program_files: vec![t.0.join("Program Files")],
+            bridge_data: None,
+        };
+        let installed = t.file("oschess-bridge/engines/stockfish-19/stockfish-windows-x86-64-universal.exe", b"");
+        assert_eq!(name_at(&installed, &roots), "Stockfish 19", "one the bridge installed");
+        let folder = "Program Files/Common Files/ChessBase/Engines.x64/Stockfish 17.1";
+        let found = t.file(&format!("{folder}/stockfish-windows-x86-64-avx2.exe"), b"");
+        assert_eq!(name_at(&found, &roots), "Stockfish 17.1", "one found in a folder");
+        let lc0 = t.file("Tools/lc0.exe", b"");
+        assert_eq!(name_at(&lc0, &roots), "lc0", "one picked by its file");
+        t.file("AppData/ChessBase/Engines.UCI/Lc0.uci", uci("Lc0 0.31", &lc0).as_bytes());
+        assert_eq!(name_at(&lc0, &roots), "Lc0 0.31", "one added to ChessBase by hand");
+        assert_eq!(name_at(&t.0.join("Tools/gone.exe"), &roots), "gone", "one that is not there");
     }
 
     #[test]
@@ -238,9 +280,6 @@ mod tests {
         let lc0 = t.file("Engines/lc0/lc0.exe", b"MZ");
         t.file("Program Files/ChessBase/Engines.x64/Fritz 19/Fritz19.engine", b"x");
         t.file("Program Files/ChessBase/Engines.x64/Komodo/komodo.exe", b"MZ");
-        let uci = |name: &str, file: &Path| {
-            format!("[ENGINE]\r\nName={name}\r\nAuthor=x\r\nFilename={}\r\n[OPTIONS]\r\nHash=64\r\n", file.display())
-        };
         t.file("AppData/ChessBase/Engines.UCI/Lc0.uci", uci("Lc0 0.31", &lc0).as_bytes());
         // The same Stockfish added by hand is listed once, under its hand-given name.
         t.file("AppData/ChessBase/Engines.UCI/SF.uci", uci("Stockfish 17.1 (mine)", &sf17).as_bytes());

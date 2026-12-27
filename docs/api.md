@@ -314,8 +314,10 @@ search by a fragment ([Games of a fragment](#games-of-a-fragment)). A client
 shows a phase it does not know as it shows these.
 `engine` names the engine the analysis
 board can use (see `GET /v1/engine/analyze`), or is `null` when `bridge.toml`
-names none. The name is the one the engine gave for itself, or its file's
-name until it has run once. `threads` and `hash` (MB) are what an analysis
+names none. The name is the one the engine gave for itself. Until it has run
+once, it is the one the bridge's settings list it under: «Stockfish 19» for a
+build the bridge installed, the name of its ChessBase entry or of its folder
+for one found there, and else its file's name. `threads` and `hash` (MB) are what an analysis
 may ask for on this computer (#58): `max` is the logical processors, and the
 largest power of two at or below half the physical memory, from 16 to 32768
 MB. `default` is what an analysis naming none gets, from `bridge.toml` or
