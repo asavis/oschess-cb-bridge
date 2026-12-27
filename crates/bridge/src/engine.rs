@@ -22,7 +22,7 @@ pub use uci::HANDSHAKE;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use chesscore::{Board, Move, Piece, Square};
@@ -393,17 +393,17 @@ struct Inner {
     /// Whether a thread looks after the process in `slot`; changed only while
     /// `slot` is held.
     watched: AtomicBool,
-    /// Whether a warm-up holds `slot`.
+    /// Whether a warm-up holds `slot`, or waits for it.
     warming: AtomicBool,
 }
 
-/// Says that a warm-up holds the slot, until it is dropped.
+/// The one warm-up an engine has at a time, until it is dropped.
 struct Warming<'a>(&'a AtomicBool);
 
 impl Warming<'_> {
-    fn of(inner: &Inner) -> Warming<'_> {
-        inner.warming.store(true, Ordering::SeqCst);
-        Warming(&inner.warming)
+    /// Nothing while another warm-up has or awaits the engine.
+    fn of(inner: &Inner) -> Option<Warming<'_>> {
+        (!inner.warming.swap(true, Ordering::SeqCst)).then(|| Warming(&inner.warming))
     }
 }
 
@@ -630,12 +630,12 @@ impl Engine {
         // this one waits, while the engine starts, and while it is set up:
         // then this engine is not started and gets nothing more.
         let wanted = || self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket;
-        // Waits while the running search stops.
-        let mut slot = lock(&inner.slot);
-        if !wanted() {
+        // Waits while the running search stops, or the idle engine gives its
+        // hash table back.
+        let Some(mut slot) = inner.take(&|_| wanted()) else {
             inner.superseded(stream, sink);
             return;
-        }
+        };
         let process = match self.process(&inner, &mut slot) {
             _ if !wanted() => {
                 inner.superseded(stream, sink);
@@ -665,28 +665,17 @@ impl Engine {
     pub fn warm(&self, search: &Search) -> Warmed {
         let uses = self.shared.uses.load(Ordering::SeqCst);
         let Some(inner) = self.current() else { return Warmed::NoEngine };
-        let mut slot = loop {
-            match inner.slot.try_lock() {
-                Ok(slot) => break slot,
-                Err(TryLockError::Poisoned(slot)) => break slot.into_inner(),
-                Err(TryLockError::WouldBlock)
-                    if self.shared.analyses.load(Ordering::SeqCst) > 0 || inner.warming.load(Ordering::SeqCst) =>
-                {
-                    return Warmed::Busy;
-                }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            }
-        };
-        let _warming = Warming::of(&inner);
-        // A newer request that used the engine while this one waited set it up.
-        if self.shared.uses.fetch_add(1, Ordering::SeqCst) != uses {
-            return Warmed::Busy;
-        }
+        let Some(_warming) = Warming::of(&inner) else { return Warmed::Busy };
         // Another engine may be chosen while this one waits, while the engine
-        // starts, and while it is set up.
-        if !self.is_current(&inner) {
-            return self.replaced();
-        }
+        // starts, and while it is set up. A newer request that used the engine
+        // while this one waited set it up, and one that has it now is left alone.
+        let wanted = |free: bool| {
+            self.is_current(&inner)
+                && self.shared.uses.load(Ordering::SeqCst) == uses
+                && (free || self.shared.analyses.load(Ordering::SeqCst) == 0)
+        };
+        let Some(mut slot) = inner.take(&wanted) else { return self.replaced() };
+        self.shared.uses.fetch_add(1, Ordering::SeqCst);
         let ready = match self.process(&inner, &mut slot) {
             _ if !self.is_current(&inner) => return self.replaced(),
             Ok(p) => warms(p, &inner.config, search),
@@ -702,7 +691,7 @@ impl Engine {
         Warmed::Failed("the engine did not say it is ready".into())
     }
 
-    /// What a warm-up answers whose engine was replaced.
+    /// What a warm-up answers whose engine was replaced or is used.
     fn replaced(&self) -> Warmed {
         if self.is_configured() { Warmed::Busy } else { Warmed::NoEngine }
     }
@@ -781,12 +770,39 @@ impl Inner {
         }
     }
 
+    /// The slot, unless somebody has it.
+    fn free(&self) -> Option<MutexGuard<'_, Option<Process>>> {
+        match self.slot.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(TryLockError::Poisoned(slot)) => Some(slot.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The slot, once nobody has it. Nothing once `wanted`, which is told
+    /// whether the slot is free, says no: whoever has it may wait long for an
+    /// engine that says nothing, and a request that is no longer wanted must
+    /// not keep its connection for that (#410).
+    fn take(&self, wanted: &dyn Fn(bool) -> bool) -> Option<MutexGuard<'_, Option<Process>>> {
+        loop {
+            // Asked with the slot in hand, so that nothing comes in between.
+            let slot = self.free();
+            if !wanted(slot.is_some()) {
+                return None;
+            }
+            if slot.is_some() {
+                return slot;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Lets go of what a process nobody uses holds: its hash table after
     /// `rest`, and the process after `idle` or once it has ended on its own.
     /// Whether one still runs, to be looked after further.
     fn let_go(&self, rest: Duration, idle: Duration) -> bool {
         // An analysis has the process.
-        let Ok(mut slot) = self.slot.try_lock() else { return true };
+        let Some(mut slot) = self.free() else { return true };
         if let Some(p) = slot.as_mut() {
             let unused = p.used.elapsed();
             if ended_while_idle(p) || unused >= idle || (unused >= rest && !rests(p)) {

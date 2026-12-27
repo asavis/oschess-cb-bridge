@@ -818,8 +818,9 @@ fn an_engine_replaced_while_it_gets_ready_is_not_used() {
             let analysis = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
             gate.reached();
             replace(&toml, &engine_line(&chosen));
-            // The chosen one does not wait for it.
+            // The chosen one does not wait for it, for a search or a warm-up.
             assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+            assert_eq!(warm(port, "hash=32"), (200, r#"{"engine":"ready"}"#.to_string()));
             assert!(!analysis.is_finished(), "the chosen engine waited for the replaced one ({isready})");
             gate.open();
             assert_eq!(analysis.join().unwrap(), Vec::<String>::new(), "the replaced engine searched ({isready})");
@@ -926,6 +927,48 @@ fn a_warm_up_waits_for_the_engine_to_give_its_table_back() {
     until("the table is given back again", WAIT_LIMIT, || bridge.app.engine.held() == (Some(16), true));
     // Given back, set by the warm-up, given back, set by this analysis: 2 + 4.
     assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 6));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An idle engine that never gives its table back keeps no request for long:
+/// one warm-up waits for it, any other leaves at once, and all of them leave,
+/// with the analyses, once another engine is chosen or a newer analysis asked
+/// for (#410).
+#[test]
+fn an_engine_stuck_at_rest_keeps_no_request() {
+    let dir = std::env::temp_dir().join(format!("bridge-stuck-at-rest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = dir.join("bridge.toml");
+    let (program, chosen) = (fake_copy(&dir, "gated-stuck"), fake_copy(&dir, "engine-c"));
+    replace(&toml, &engine_line(&program));
+    // The handshake and the analysis ask first; then the table is given back.
+    let gate = Gate::new(&program, 3);
+    let engine = Engine::from_config_file(Arc::new(Watched::new(toml.clone())));
+    let (port, _bridge) = start(engine.resting_after(Duration::from_millis(300)));
+    assert_eq!(Analysis::open(port, "depth=1&hash=64").rest().last().unwrap(), BEST);
+    gate.reached();
+    let busy = (200, r#"{"engine":"busy"}"#.to_string());
+    std::thread::scope(|scope| {
+        let warms: Vec<_> = (0..6).map(|_| scope.spawn(|| warm(port, "hash=96"))).collect();
+        until("all but one warm-up left", WAIT_LIMIT, || warms.iter().filter(|w| w.is_finished()).count() >= 5);
+        assert!(!warms.iter().all(|w| w.is_finished()), "no warm-up waited for the engine");
+        // An analysis comes first: the last warm-up leaves the engine to it.
+        let older = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+        for warmed in warms {
+            assert_eq!(warmed.join().unwrap(), busy);
+        }
+        // A newer one, of the same view, ends the wait of the older.
+        let newer = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+        until("one of the analyses left", WAIT_LIMIT, || older.is_finished() || newer.is_finished());
+        // The chosen engine serves everybody, and nobody waits for the old one.
+        replace(&toml, &engine_line(&chosen));
+        assert_eq!(warm(port, "hash=80"), (200, r#"{"engine":"ready"}"#.to_string()));
+        for analysis in [older, newer] {
+            assert_eq!(analysis.join().unwrap(), Vec::<String>::new());
+        }
+    });
+    assert_eq!(gate.readies(), 3, "the engine was used while it gave its table back");
+    gate.open();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
