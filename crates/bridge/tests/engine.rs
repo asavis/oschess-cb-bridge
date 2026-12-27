@@ -972,6 +972,32 @@ fn an_engine_stuck_at_rest_keeps_no_request() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An analysis whose client left while the engine gives its table back leaves
+/// too: it neither fills the table again nor starts an engine that failed at
+/// that (#410).
+#[test]
+fn an_analysis_whose_client_left_does_not_wake_the_engine() {
+    let dir = std::env::temp_dir().join(format!("bridge-client-left-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, held) in [("gated-left", (Some(16), true)), ("gated-exit", (None, false))] {
+        let program = fake_copy(&dir, name);
+        // The handshake and the analysis ask first; then the table is given back.
+        let gate = Gate::new(&program, 3);
+        let config = EngineConfig::new(program, Some(1), Some(64));
+        let (port, bridge) = start(Engine::new(config).resting_after(Duration::from_millis(300)));
+        assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+        gate.reached();
+        let waiting = Analysis::open(port, "hash=512&newgame=1&moves=d2d4");
+        until("the analysis waits", WAIT_LIMIT, || bridge.app.engine.analyzing(WAIT_LIMIT));
+        drop(waiting);
+        until("the analysis leaves", WAIT_LIMIT, || !bridge.app.engine.analyzing(WAIT_LIMIT));
+        gate.open();
+        until("the engine is done with its table", WAIT_LIMIT, || bridge.app.engine.held() == held);
+        assert_eq!(gate.readies(), 3, "the engine was used for a client that left ({name})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The database list and the engine read `bridge.toml` alike (#70), through
 /// the one reader of it a start gives both (#175): a file that cannot be
 /// parsed keeps the databases and the engine read before, and the next good

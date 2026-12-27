@@ -626,18 +626,20 @@ impl Engine {
         // The view first: the running search reads it once it sees the newer ticket.
         *lock(&inner.newest_stream) = stream.to_string();
         let ticket = inner.turn.fetch_add(1, Ordering::SeqCst) + 1;
-        // Another engine may be chosen, or a newer analysis asked for, while
-        // this one waits, while the engine starts, and while it is set up:
-        // then this engine is not started and gets nothing more.
-        let wanted = || self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket;
+        // Another engine may be chosen, a newer analysis asked for, or the
+        // client gone, while this one waits, while the engine starts, and while
+        // it is set up: then this engine is not started and gets nothing more.
+        let wanted = |sink: &mut dyn Sink| {
+            self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket && !sink.gone()
+        };
         // Waits while the running search stops, or the idle engine gives its
         // hash table back.
-        let Some(mut slot) = inner.take(&|_| wanted()) else {
+        let Some(mut slot) = inner.take(&mut |_| wanted(sink)) else {
             inner.superseded(stream, sink);
             return;
         };
         let process = match self.process(&inner, &mut slot) {
-            _ if !wanted() => {
+            _ if !wanted(sink) => {
                 inner.superseded(stream, sink);
                 return;
             }
@@ -669,12 +671,12 @@ impl Engine {
         // Another engine may be chosen while this one waits, while the engine
         // starts, and while it is set up. A newer request that used the engine
         // while this one waited set it up, and one that has it now is left alone.
-        let wanted = |free: bool| {
+        let mut wanted = |free: bool| {
             self.is_current(&inner)
                 && self.shared.uses.load(Ordering::SeqCst) == uses
                 && (free || self.shared.analyses.load(Ordering::SeqCst) == 0)
         };
-        let Some(mut slot) = inner.take(&wanted) else { return self.replaced() };
+        let Some(mut slot) = inner.take(&mut wanted) else { return self.replaced() };
         self.shared.uses.fetch_add(1, Ordering::SeqCst);
         let ready = match self.process(&inner, &mut slot) {
             _ if !self.is_current(&inner) => return self.replaced(),
@@ -783,7 +785,7 @@ impl Inner {
     /// whether the slot is free, says no: whoever has it may wait long for an
     /// engine that says nothing, and a request that is no longer wanted must
     /// not keep its connection for that (#410).
-    fn take(&self, wanted: &dyn Fn(bool) -> bool) -> Option<MutexGuard<'_, Option<Process>>> {
+    fn take(&self, wanted: &mut dyn FnMut(bool) -> bool) -> Option<MutexGuard<'_, Option<Process>>> {
         loop {
             // Asked with the slot in hand, so that nothing comes in between.
             let slot = self.free();
@@ -821,7 +823,7 @@ impl Inner {
         p: &mut Process,
         search: &Search,
         ticket: u64,
-        wanted: &dyn Fn() -> bool,
+        wanted: &dyn Fn(&mut dyn Sink) -> bool,
         stream: &str,
         sink: &mut dyn Sink,
     ) -> Outcome {
@@ -836,7 +838,7 @@ impl Inner {
         if !p.sync(threads, hash_mb, Some(search)).unwrap_or(false) {
             return exited(p, sink, "before an analysis, not ready");
         }
-        if !wanted() {
+        if !wanted(sink) {
             self.superseded(stream, sink);
             return Outcome::Kept;
         }
