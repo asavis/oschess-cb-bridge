@@ -41,7 +41,7 @@ h1 { font-size: 28px; font-weight: 600; line-height: 36px; margin: 0 0 16px; }
 #folders > .row:first-child { border-top: 0; }
 .row.top { align-items: flex-start; flex-wrap: wrap; }
 /* A line of its own under a row's text, aligned with it past the icon. */
-.row .wide { flex-basis: calc(100% - 34px); margin: 0 0 0 34px; }
+.row .wide { flex-basis: calc(100% - 34px); min-width: 0; margin: 0 0 0 34px; }
 .row.top > .btn { margin-top: 4px; }
 .row.end { justify-content: flex-end; min-height: 52px; }
 .row > svg { color: var(--fg); }
@@ -52,7 +52,7 @@ h1 { font-size: 28px; font-weight: 600; line-height: 36px; margin: 0 0 16px; }
 
 .warning { display: flex; align-items: center; gap: 6px; color: var(--warn); margin-top: 4px; }
 .code-line, .confirm, .port-form { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
-.code-line .field { flex: 1; font-size: 13px; white-space: nowrap; overflow: hidden; }
+.code-line .field { flex: 1; height: auto; min-height: 32px; padding: 6px 10px; font-size: 13px; overflow-wrap: anywhere; }
 .port-form .field { width: 110px; }
 .error { margin-top: 6px; }
 
@@ -86,7 +86,9 @@ button.link:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
    room (#412). */
 @media (max-width: 759px) {
   .side { width: 196px; }
-  #autostart-state { max-width: 38%; }
-  .port-form { flex-wrap: wrap; }
+  /* What does not fit beside a row's text goes under it. */
+  .row { flex-wrap: wrap; justify-content: flex-end; }
+  .text { flex-basis: 200px; }
+  .confirm, .port-form { flex-wrap: wrap; }
   .port-form .field { flex: none; }
 }
