@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use chesscore::{Board, Move, Piece, Square};
 
+use crate::engines::{self, Roots};
 use crate::http::Sink;
 use crate::json::{self, Obj};
 use crate::machine;
@@ -316,6 +317,16 @@ fn standard_uci(board: &Board, mv: Move) -> String {
     mv.to_string()
 }
 
+/// What `/v1/status` says of the engine the configuration names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    /// What it said in the handshake, else the name the settings list it under.
+    pub name: String,
+    /// The configured `Threads` and `Hash`, which an analysis naming none uses.
+    pub threads: u32,
+    pub hash_mb: u32,
+}
+
 /// The engine, or none when the configuration names none. One built from
 /// `bridge.toml` follows the file: a changed engine takes effect at the next
 /// analysis, as a changed list of databases does.
@@ -463,18 +474,27 @@ impl Engine {
         *lock(&self.shared.handshake) = limit;
     }
 
-    /// The engine's name for `/v1/status`: what it said in the handshake,
-    /// else its file's name; `None` without an engine.
-    pub fn name(&self) -> Option<String> {
+    /// The engine for `/v1/status`; `None` without one. All of it is of one
+    /// engine, also when `bridge.toml` names another meanwhile.
+    pub fn chosen(&self) -> Option<Chosen> {
         let inner = self.current()?;
         let said = lock(&inner.name).clone();
-        Some(said.unwrap_or_else(|| file_stem(&inner.config.program)))
+        let name = said.unwrap_or_else(|| self.listed_name(&inner.config.program));
+        Some(Chosen { name, threads: inner.config.threads, hash_mb: inner.config.hash_mb })
     }
 
-    /// The configured `Threads` and `Hash` for `/v1/status`, which an analysis
-    /// naming none uses; `None` without an engine.
-    pub fn defaults(&self) -> Option<(u32, u32)> {
-        self.current().map(|i| (i.config.threads, i.config.hash_mb))
+    /// The name of the [`chosen`](Self::chosen) engine (tests).
+    pub fn name(&self) -> Option<String> {
+        self.chosen().map(|c| c.name)
+    }
+
+    /// The name the settings list the engine `program` under (#407), looked up
+    /// each time, as an install can change it. The bridge's data folder is the
+    /// one of the `bridge.toml` the engine follows.
+    fn listed_name(&self, program: &Path) -> String {
+        let data = self.shared.file.as_ref().and_then(|file| file.path().parent());
+        let roots = Roots { bridge_data: data.map(Path::to_path_buf), ..Roots::system() };
+        engines::listed_name(program, &roots)
     }
 
     pub fn is_configured(&self) -> bool {

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use bridge::config;
-use bridge::engines::Found;
+use bridge::engines::{Found, name_of};
 use bridge::stockfish::{self, Build, Progress};
 use bridge::sync::lock;
 use serde::Serialize;
@@ -217,18 +217,6 @@ pub fn offer_notice(
 pub fn recommend_install(chosen: Option<&Path>, found: &[Found], newest: &Build) -> bool {
     let chosen_current = chosen.is_some_and(|c| stockfish::is_current(newest, c, &name_of(c, found)));
     !chosen_current && !found.iter().any(|f| stockfish::is_current(newest, &f.path, &f.name))
-}
-
-/// The name of the `chosen` engine: as `found` names it, else after its file
-/// without `.exe`, as the list names an engine by its file.
-fn name_of(chosen: &Path, found: &[Found]) -> String {
-    match found.iter().find(|f| f.path.as_os_str() == chosen.as_os_str()) {
-        Some(f) => f.name.clone(),
-        None => {
-            let path = chosen.to_string_lossy();
-            path.rsplit(['\\', '/']).next().unwrap_or(&path).trim_end_matches(".exe").to_string()
-        }
-    }
 }
 
 /// Puts off the Stockfish offer until the next bridge version: notes in the

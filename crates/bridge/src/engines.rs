@@ -9,6 +9,8 @@
 //! or `ChessBase` in Program Files. ChessBase's own `.eng` and `.engine`
 //! engines are not UCI and are not listed.
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use cbformat::codepage::CodePage;
@@ -61,14 +63,27 @@ const MAX_FOUND: usize = 100;
 /// The engines under `roots`, each executable once, in the order found:
 /// those added by hand first, then those installed with the programs.
 pub fn find(roots: &Roots) -> Vec<Found> {
-    let mut found: Vec<Found> = Vec::new();
-    let mut add = |f: Found| {
+    find_until(roots, |_| false)
+}
+
+/// The engines [`find`] lists, up to the first one that is `enough`.
+fn find_until(roots: &Roots, enough: impl Fn(&Found) -> bool) -> Vec<Found> {
+    let (mut found, mut known) = (Vec::new(), HashSet::new());
+    let _ = each(roots, &mut |f| {
         let key = std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
-        let known = found.iter().any(|g| std::fs::canonicalize(&g.path).unwrap_or_else(|_| g.path.clone()) == key);
-        if !known && found.len() < MAX_FOUND && f.path.is_file() {
-            found.push(f);
+        if !f.path.is_file() || !known.insert(key) {
+            return ControlFlow::Continue(());
         }
-    };
+        let last = enough(&f) || found.len() + 1 == MAX_FOUND;
+        found.push(f);
+        if last { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    found
+}
+
+/// Hands `add` what may be an engine under `roots`, in the list's order, until
+/// it has enough.
+fn each(roots: &Roots, add: &mut dyn FnMut(Found) -> ControlFlow<()>) -> ControlFlow<()> {
     // The builds the bridge installed first, each in engines\stockfish-<version>.
     if let Some(data) = &roots.bridge_data {
         for folder in folders(&data.join("engines")) {
@@ -82,7 +97,7 @@ pub fn find(roots: &Roots) -> Vec<Found> {
                     path,
                     source: BRIDGE,
                     version: Some(version.into()),
-                });
+                })?;
             }
         }
     }
@@ -96,7 +111,7 @@ pub fn find(roots: &Roots) -> Vec<Found> {
     for folder in &uci_folders {
         for file in files(folder).into_iter().filter(|f| has_extension(f, "uci")) {
             if let Some(f) = read_uci(&file) {
-                add(f);
+                add(f)?;
             }
         }
     }
@@ -109,12 +124,31 @@ pub fn find(roots: &Roots) -> Vec<Found> {
                     candidates.extend(files(&sub));
                 }
                 for path in candidates.into_iter().filter(|p| is_stockfish(p)) {
-                    add(Found { name: engine_name(&path), source: source_of(&path), path, version: None });
+                    add(Found { name: engine_name(&path), source: source_of(&path), path, version: None })?;
                 }
             }
         }
     }
-    found
+    ControlFlow::Continue(())
+}
+
+/// [`name_of`] the `chosen` engine in the list under `roots`, of which no more
+/// is looked at than up to that engine.
+pub fn listed_name(chosen: &Path, roots: &Roots) -> String {
+    name_of(chosen, &find_until(roots, |f| f.path == chosen))
+}
+
+/// The name of the `chosen` engine: as `found` names it, else after its file
+/// without `.exe`, as the list names an engine by its file. Both the settings
+/// and `/v1/status` of an engine that has not run yet (#407) name it so.
+pub fn name_of(chosen: &Path, found: &[Found]) -> String {
+    match found.iter().find(|f| f.path == chosen) {
+        Some(f) => f.name.clone(),
+        None => {
+            let path = chosen.to_string_lossy();
+            path.rsplit(['\\', '/']).next().unwrap_or(&path).trim_end_matches(".exe").to_string()
+        }
+    }
 }
 
 /// The files directly in `folder`, sorted; none when it cannot be read.
@@ -222,10 +256,38 @@ mod tests {
         }
     }
 
+    /// The text of a `.uci` file that names the engine `file`.
+    fn uci(name: &str, file: &Path) -> String {
+        format!("[ENGINE]\r\nName={name}\r\nAuthor=x\r\nFilename={}\r\n[OPTIONS]\r\nHash=64\r\n", file.display())
+    }
+
     impl Drop for Tree {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// An engine that has not run yet is named as the settings list it (#407).
+    #[test]
+    fn an_engine_is_named_as_the_list_names_it() {
+        let t = Tree::new("name-at");
+        let roots = Roots {
+            app_data: Some(t.0.join("AppData")),
+            program_files: vec![t.0.join("Program Files")],
+            bridge_data: Some(t.0.join("oschess-bridge")),
+        };
+        let installed = t.file("oschess-bridge/engines/stockfish-19/stockfish-windows-x86-64-universal.exe", b"");
+        assert_eq!(listed_name(&installed, &roots), "Stockfish 19", "one the bridge installed");
+        let folder = "Program Files/Common Files/ChessBase/Engines.x64/Stockfish 17.1";
+        let found = t.file(&format!("{folder}/stockfish-windows-x86-64-avx2.exe"), b"");
+        assert_eq!(listed_name(&found, &roots), "Stockfish 17.1", "one found in a folder");
+        let lc0 = t.file("Tools/lc0.exe", b"");
+        assert_eq!(listed_name(&lc0, &roots), "lc0", "one picked by its file");
+        let own = t.file("Tools/engines/stockfish-17/stockfish-tuned.exe", b"");
+        assert_eq!(listed_name(&own, &roots), "stockfish-tuned", "one picked in a folder like the bridge's own");
+        t.file("AppData/ChessBase/Engines.UCI/Lc0.uci", uci("Lc0 0.31", &lc0).as_bytes());
+        assert_eq!(listed_name(&lc0, &roots), "Lc0 0.31", "one added to ChessBase by hand");
+        assert_eq!(listed_name(&t.0.join("Tools/gone.exe"), &roots), "gone", "one that is not there");
     }
 
     #[test]
@@ -238,9 +300,6 @@ mod tests {
         let lc0 = t.file("Engines/lc0/lc0.exe", b"MZ");
         t.file("Program Files/ChessBase/Engines.x64/Fritz 19/Fritz19.engine", b"x");
         t.file("Program Files/ChessBase/Engines.x64/Komodo/komodo.exe", b"MZ");
-        let uci = |name: &str, file: &Path| {
-            format!("[ENGINE]\r\nName={name}\r\nAuthor=x\r\nFilename={}\r\n[OPTIONS]\r\nHash=64\r\n", file.display())
-        };
         t.file("AppData/ChessBase/Engines.UCI/Lc0.uci", uci("Lc0 0.31", &lc0).as_bytes());
         // The same Stockfish added by hand is listed once, under its hand-given name.
         t.file("AppData/ChessBase/Engines.UCI/SF.uci", uci("Stockfish 17.1 (mine)", &sf17).as_bytes());

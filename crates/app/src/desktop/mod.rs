@@ -27,15 +27,10 @@ use crate::busy::BUSY;
 use crate::channel::Channel;
 use crate::diagnostics;
 use crate::i18n::Strings;
+use crate::launch::{self, AUTOSTART_ARG};
 use crate::reports::{Kind, Report};
 use crate::status::{Asked, IDLE_TICK, Pace, Problem, TICK, View};
 use server::Shared;
-
-/// The argument the Run key starts the app with. Nothing reads it: a start at
-/// sign-in runs as a start by hand does, and the Store's startup task passes
-/// none. It stays because the Run values already written carry it, so that a
-/// version that needs to tell the two starts apart still can.
-const AUTOSTART_ARG: &str = "--autostart";
 
 /// The channel, asked of Windows once.
 static CHANNEL: OnceLock<Channel> = OnceLock::new();
@@ -45,17 +40,51 @@ pub(crate) fn channel() -> &'static Channel {
     CHANNEL.get_or_init(package::channel)
 }
 
+/// Starts the app again with the argument of a start by Windows and ends this
+/// process ([`launch::lacks_argument`]). It never goes on without the
+/// argument: a running bridge would open oschess for it.
+fn start_with_argument() -> ! {
+    let started = std::env::current_exe()
+        .and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).arg(AUTOSTART_ARG).spawn());
+    match started {
+        Ok(_) => std::process::exit(0),
+        Err(e) => cannot_start(format!("the app cannot start again as started by Windows: {e}"), line!()),
+    }
+}
+
+/// Logs and reports the failure `line` met at the source line `at`, and ends
+/// the app.
+fn cannot_start(line: String, at: u32) -> ! {
+    // The log may not be open yet: the app can fail before the bridge
+    // starts.
+    if let Ok(dir) = bridge::start::data_dir() {
+        bridge::log::open(&dir);
+    }
+    bridge::log!("{line}");
+    // Filed and sent before the exit: nothing sends it after (#342).
+    let fingerprint = format!("{}:{at}", diagnostics::source_file(file!()));
+    reporting::file_at_exit(Report { opening: None, kind: Kind::Error, message: line, tags: vec![], fingerprint });
+    std::process::exit(1);
+}
+
 pub fn run() {
     crate::diagnostics::install_runtime_logger();
     log_panics();
     let prefs = bridge::start::data_dir().ok().map(|dir| crate::prefs::load(&dir)).unwrap_or_default();
     let strings = Strings::new(prefs.language(system::display_language()));
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let activation = channel().is_store().then(package::activation);
+    if launch::lacks_argument(&arguments, activation) {
+        start_with_argument();
+    }
+    let by_windows = launch::by_windows(&arguments, activation);
     let context = tauri::generate_context!();
     let mut builder = tauri::Builder::default()
         // First: a second start hands over to this one and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // A second start before this one finished starting has nothing to open yet.
-            if app.try_state::<Arc<Shared>>().is_some() {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A second start before this one finished starting has nothing to
+            // open yet, and one by Windows opens nothing (#408).
+            if app.try_state::<Arc<Shared>>().is_some() && !launch::by_argument(&args) {
                 commands::open_oschess_now(app);
             }
         }))
@@ -129,6 +158,15 @@ pub fn run() {
             if started.pair {
                 commands::open_pairing_now(app.handle());
             }
+            // Before the updater's start, which removes the note of an install.
+            let start = launch::Start {
+                by_windows,
+                after_update: shared.dir().is_ok_and(|dir| crate::updates::after_install(&dir)),
+                shows: started.first_run || started.pair,
+            };
+            if launch::opens_flyout(start) {
+                windows::open_flyout(app.handle());
+            }
             watch(app.handle().clone(), shared);
             watchdog::start(app.handle());
             updater::start(app.handle());
@@ -145,25 +183,7 @@ pub fn run() {
                 api.prevent_exit();
             }
         }),
-        Err(e) => {
-            // The log may not be open yet: the app can fail before the bridge
-            // starts.
-            if let Ok(dir) = bridge::start::data_dir() {
-                bridge::log::open(&dir);
-            }
-            let line = format!("the app cannot start: {e}");
-            bridge::log!("{line}");
-            // Filed and sent before the exit: nothing sends it after (#342).
-            let fingerprint = format!("{}:{}", diagnostics::source_file(file!()), line!());
-            reporting::file_at_exit(Report {
-                opening: None,
-                kind: Kind::Error,
-                message: line,
-                tags: vec![],
-                fingerprint,
-            });
-            std::process::exit(1);
-        }
+        Err(e) => cannot_start(format!("the app cannot start: {e}"), line!()),
     }
 }
 

@@ -622,6 +622,83 @@ fn replace(path: &Path, text: &str) {
     replace_with(path, text, |_| {});
 }
 
+/// Until it has run, an engine is named as the settings list it (#407): the
+/// build the bridge installed into its data folder by its version, and one
+/// picked elsewhere by its file, even in a folder that looks the same.
+#[test]
+fn an_engine_that_has_not_run_is_named_as_the_settings_list_it() {
+    let dir = std::env::temp_dir().join(format!("bridge-listed-{}", std::process::id()));
+    let data = dir.join("data");
+    let named = |engine: &Path| {
+        std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        std::fs::write(engine, b"").unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let toml = data.join("bridge.toml");
+        std::fs::write(&toml, engine_line(engine)).unwrap();
+        Engine::following(Arc::new(Watched::new(toml)), Duration::from_secs(3600)).name()
+    };
+    let installed = data.join("engines/stockfish-19/stockfish-windows-x86-64-universal.exe");
+    assert_eq!(named(&installed).as_deref(), Some("Stockfish 19"));
+    let elsewhere = dir.join("tools/engines/stockfish-17/stockfish-tuned.exe");
+    assert_eq!(named(&elsewhere).as_deref(), Some("stockfish-tuned"));
+    // The settings show another path to the same build as an engine of its own.
+    #[cfg(unix)]
+    {
+        let alias = dir.join("tools/picked.exe");
+        std::os::unix::fs::symlink(&installed, &alias).unwrap();
+        assert_eq!(named(&alias).as_deref(), Some("picked"));
+    }
+    // One running bridge follows a removal and an install at the same path,
+    // however the path is written.
+    let toml = data.join("bridge.toml");
+    std::fs::write(&toml, engine_line(&data.join("engines/./stockfish-19").join(installed.file_name().unwrap())))
+        .unwrap();
+    let engine = Engine::following(Arc::new(Watched::new(toml)), Duration::from_secs(3600));
+    assert_eq!(engine.name().as_deref(), Some("Stockfish 19"));
+    std::fs::remove_file(&installed).unwrap();
+    assert_eq!(engine.name().as_deref(), Some("stockfish-windows-x86-64-universal"));
+    std::fs::write(&installed, b"").unwrap();
+    assert_eq!(engine.name().as_deref(), Some("Stockfish 19"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the status says of the engine is of one engine, also when another is
+/// chosen while its name is looked up among many (#407).
+#[test]
+fn the_status_never_mixes_two_engines() {
+    let dir = std::env::temp_dir().join(format!("bridge-mixed-{}", std::process::id()));
+    let installed = dir.join("engines/stockfish-19");
+    std::fs::create_dir_all(&installed).unwrap();
+    for i in 0..60 {
+        std::fs::write(installed.join(format!("stockfish-{i:02}.exe")), b"").unwrap();
+    }
+    let toml = dir.join("bridge.toml");
+    let choose = |engine: &Path, hash: u32| {
+        replace(&toml, &engine_line(engine).replace("engine_hash = 16", &format!("engine_hash = {hash}")));
+    };
+    let (listed, picked) = (installed.join("stockfish-59.exe"), dir.join("picked.exe"));
+    choose(&listed, 16);
+    let engine = Engine::following(Arc::new(Watched::new(toml.clone())), Duration::from_secs(3600));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                choose(&picked, 64);
+                engine.is_configured();
+                choose(&listed, 16);
+                engine.is_configured();
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let chosen = engine.chosen().expect("an engine is always chosen");
+            let pair = (chosen.name.as_str(), chosen.hash_mb);
+            assert!([("Stockfish 19", 16), ("picked", 64)].contains(&pair), "{pair:?}");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_engine_follows_bridge_toml() {
     let dir = std::env::temp_dir().join(format!("bridge-follow-{}", std::process::id()));

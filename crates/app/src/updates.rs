@@ -263,7 +263,8 @@ where
 /// downloads first, then waits until `ready` (idle and restartable,
 /// [`store_ready`]) so that no work begun during the download is lost, notes
 /// where it started from in `dir`, asks for the restart and installs. A
-/// process still running after the install forgets the note. `Ok` when the
+/// process still running after that forgets the note, also when the restart
+/// could not be asked for: the next start is a person's (#408). `Ok` when the
 /// install reported completion or the user declined the download or the
 /// install, preserving which outcome occurred for the UI; an error says why
 /// it did not take place otherwise.
@@ -279,9 +280,7 @@ pub fn install_store_update(
         StoreOutcome::Incomplete => return Err("the Store download did not complete".into()),
     }
     wait_ready();
-    note_from(dir, running)?;
-    store.register_restart()?;
-    let installed = store.install();
+    let installed = note_from(dir, running).and_then(|()| store.register_restart()).and_then(|()| store.install());
     forget(dir);
     match installed? {
         outcome @ (StoreOutcome::Completed | StoreOutcome::Declined) => Ok(outcome),
@@ -335,6 +334,13 @@ fn write_note(dir: &Path, name: &str, text: &str) -> Result<(), String> {
         bridge::fault!("the note {name} cannot be written: {e}");
         format!("{name}: {e}")
     })
+}
+
+/// Whether the last run ended in an install: the installer or Windows made
+/// this start, not a person (#408). [`updated`] removes the notes, so ask
+/// before it.
+pub fn after_install(dir: &Path) -> bool {
+    [NOTE, FROM].iter().any(|name| dir.join(name).is_file())
 }
 
 /// Removes the notes, after an install that did not take place.
@@ -646,6 +652,25 @@ mod tests {
 
     /// A note that cannot be written fails with an error the updater logs as
     /// it is: it names the note, and neither its folder nor any above it.
+    /// The start after an install is told apart (#408) until the notes are read.
+    #[test]
+    fn a_start_after_an_install_is_known_by_its_note() {
+        let dir = std::env::temp_dir().join(format!("bridge-app-after-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!after_install(&dir));
+        for write in [note, note_from] {
+            write(&dir, "1.2.3").unwrap();
+            assert!(after_install(&dir));
+            updated(&dir, "1.2.3");
+            assert!(!after_install(&dir), "a later start is not after the install");
+        }
+        note(&dir, "1.2.4").unwrap();
+        forget(&dir);
+        assert!(!after_install(&dir), "the install did not take place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_note_that_fails_names_no_folder() {
         let top = std::env::temp_dir().join(format!("bridge-app-note-{}", std::process::id()));
@@ -763,6 +788,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let events = std::cell::RefCell::new(Vec::new());
+        let registered = std::cell::RefCell::new(Ok(()));
         let request = |download: Result<StoreOutcome, String>, install: Result<StoreOutcome, String>| {
             events.borrow_mut().clear();
             let store = StoreCalls {
@@ -772,7 +798,7 @@ mod tests {
                 },
                 register_restart: || {
                     events.borrow_mut().push("register".to_string());
-                    Ok(())
+                    registered.borrow().clone()
                 },
                 install: || {
                     let noted = std::fs::read_to_string(dir.join(FROM)).unwrap_or_default();
@@ -795,6 +821,12 @@ mod tests {
             assert_eq!(*events.borrow(), ["download", "ready", "register", "install from 1.2.0"], "{installed:?}");
             assert!(!dir.join(FROM).exists(), "a process still running forgets the note");
         }
+
+        *registered.borrow_mut() = Err("no restart".to_string());
+        assert_eq!(request(Ok(Completed), Ok(Completed)), Err("no restart".to_string()));
+        assert_eq!(*events.borrow(), ["download", "ready", "register"], "nothing is installed");
+        assert!(!after_install(&dir), "the next start is a person's");
+        *registered.borrow_mut() = Ok(());
 
         note_from(&dir, "1.0.0").unwrap();
         for (downloaded, result) in [

@@ -53,10 +53,10 @@ they use the same port.
    Everything it found is already chosen, so **Next** is usually all it takes.
    Its last screen, «All set», opens your default browser on the oschess
    Library with the pairing link.
-5. The browser asks whether oschess may access devices on your local network.
-   Choose **Allow**: the bridge is on your own computer, and this lets the page
-   reach it. The Library's ChessBase section connects, and the tray mark's
-   tooltip says how many databases are ready.
+5. The browser asks whether oschess may reach other programs on your computer.
+   Choose **Allow**: the bridge is one, and this lets the page reach it. The
+   Library's ChessBase section connects, and the tray mark's tooltip says how
+   many databases are ready.
 
 If you chose **Block**, or take the permission back later, the ChessBase
 section says so. Allow it again in the site's settings (the icon to the left of
@@ -287,9 +287,11 @@ the colour of the bridge's state: the taskbar's own colour when the databases
 are ready; amber while one opens or downloads, or when one cannot be opened or
 is not found; red when the bridge cannot serve at all, such as with its port
 in use. The tooltip says which. A click opens a flyout with the running
-version, state and databases, and the right-click menu opens oschess, the
-settings (extra database folders, the port, the pairing code, starting with Windows, updates), checks
-for updates or quits. Checking from the menu opens General settings, where
+version, state and databases, and so does a start by hand, such as from the
+Start menu, as the mark is often hidden behind the arrow beside the clock. A
+start by Windows at sign-in or after an update opens nothing. The right-click
+menu opens oschess, the settings (extra database folders, the port, the pairing
+code, starting with Windows, updates), checks for updates or quits. Checking from the menu opens General settings, where
 the progress and last result stay visible even when Windows notifications are
 off. Closing and reopening Settings keeps that result; repeated clicks share
 a check already in progress. The result distinguishes no update offered by the

@@ -23,8 +23,9 @@ use tauri::{
     Window, WindowEvent, Wry,
 };
 
-use super::{alerts, faults, reporting, shared, watchdog};
+use super::{alerts, faults, reporting, shared, tray, watchdog};
 use crate::i18n::Strings;
+use crate::launch::{self, Area};
 use crate::opening::{self, Check, FlyoutClick, LIMIT, Opening, Stage, WebView2AtStart};
 use crate::reports::{Kind, Report};
 use crate::status::Asked;
@@ -316,15 +317,13 @@ fn flyout_spec(app: &AppHandle, flyout: u64) -> Spec {
 /// here on the event loop's thread.
 pub fn toggle_flyout(app: &AppHandle, rect: Rect) {
     let shared = shared(app);
-    let scale = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+    let anchor = physical(app, rect);
     let click = {
         let mut flyout = lock(&shared.flyout);
         if !flyout.life.shown() && flyout.hidden_at.is_some_and(|t| t.elapsed() < REOPEN_GUARD) {
             return;
         }
-        let at = rect.position.to_physical::<f64>(scale);
-        let size = rect.size.to_physical::<f64>(scale);
-        flyout.anchor = Some((at.x, at.y, size.width, size.height));
+        flyout.anchor = Some(anchor);
         flyout.life.click()
     };
     match click {
@@ -334,6 +333,25 @@ pub fn toggle_flyout(app: &AppHandle, rect: Rect) {
         }
         FlyoutClick::Close(flyout) => destroy_flyout(app, flyout),
         FlyoutClick::Wait => {}
+    }
+}
+
+/// `rect` in physical pixels: x, y, width, height.
+fn physical(app: &AppHandle, rect: Rect) -> (f64, f64, f64, f64) {
+    let scale = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+    let at = rect.position.to_physical::<f64>(scale);
+    let size = rect.size.to_physical::<f64>(scale);
+    (at.x, at.y, size.width, size.height)
+}
+
+/// Opens the flyout at a start by hand (#408), as a click on the tray mark
+/// does. No click tells where the mark is, so [`show_flyout`] asks.
+pub fn open_flyout(app: &AppHandle) {
+    let shared = shared(app);
+    let click = lock(&shared.flyout).life.click();
+    if let FlyoutClick::Build(flyout) = click {
+        shared.ask(Asked::Window);
+        spawn_window(app, flyout_spec(app, flyout));
     }
 }
 
@@ -348,7 +366,10 @@ fn destroy_flyout(app: &AppHandle, flyout: u64) {
 
 /// Puts the flyout by the tray mark and shows it.
 fn show_flyout(app: &AppHandle, window: &WebviewWindow) {
-    let anchor = lock(&shared(app).flyout).anchor;
+    let shared = shared(app);
+    let clicked = lock(&shared.flyout).anchor;
+    let anchor = clicked.or_else(|| tray::rect(app).map(|rect| physical(app, rect)));
+    lock(&shared.flyout).anchor = anchor;
     place(window, anchor);
     if let Err(e) = window.show().and_then(|()| window.set_focus()) {
         bridge::fault!("the flyout cannot be shown: {e}");
@@ -423,15 +444,27 @@ pub fn hide_flyout(app: &AppHandle) {
 }
 
 /// Puts the flyout above the tray mark, or below it when the taskbar is at
-/// the top, inside the screen's work area.
+/// the top, inside the screen's work area; without a mark, by the clock.
 fn place(window: &WebviewWindow, anchor: Option<(f64, f64, f64, f64)>) {
-    let Some((x, y, w, h)) = anchor else { return };
-    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-    let Ok(Some(monitor)) = window.monitor_from_point(cx, cy) else { return };
+    let mark = anchor.map(|(x, y, w, h)| (x + w / 2.0, y + h / 2.0));
+    let found = match mark {
+        Some((x, y)) => window.monitor_from_point(x, y),
+        None => window.primary_monitor(),
+    };
+    let Ok(Some(monitor)) = found else { return };
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
     let (left, top) = (f64::from(work.position.x), f64::from(work.position.y));
     let (width, height) = (f64::from(work.size.width), f64::from(work.size.height));
+    let (cx, cy) = mark.unwrap_or_else(|| {
+        let screen = Area {
+            left: f64::from(monitor.position().x),
+            top: f64::from(monitor.position().y),
+            width: f64::from(monitor.size().width),
+            height: f64::from(monitor.size().height),
+        };
+        launch::clock_corner(screen, Area { left, top, width, height })
+    });
     let size = window.outer_size().unwrap_or(PhysicalSize::new(0, 0));
     let (fw, fh) = (f64::from(size.width), f64::from(size.height));
     let margin = MARGIN * scale;

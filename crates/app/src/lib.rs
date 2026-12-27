@@ -9,6 +9,7 @@ pub mod channel;
 pub mod choices;
 pub mod diagnostics;
 pub mod i18n;
+pub mod launch;
 pub mod opening;
 pub mod prefs;
 pub mod reports;

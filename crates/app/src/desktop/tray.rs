@@ -4,7 +4,7 @@
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Manager, Rect, Wry};
 
 use super::autostart::{self, State};
 use super::{commands, reporting, shared, updater, windows};
@@ -100,6 +100,12 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     builder.build(app)?;
     app.manage(MenuLabels { open, settings, code, report, update, quit });
     Ok(())
+}
+
+/// Where Windows shows the tray mark, or the arrow it hides behind; `None`
+/// when Windows does not say.
+pub fn rect(app: &AppHandle) -> Option<Rect> {
+    app.tray_by_id(TRAY)?.rect().ok().flatten()
 }
 
 struct MenuLabels {
