@@ -1432,11 +1432,11 @@ body: one JSON object per line, until the search ends.
 
 `EventSource` cannot send the `Authorization` header, so a client reads the
 body from `fetch` as a stream. The engine runs at below-normal priority and
-starts with the first request. After a minute without one it is set to the
-smallest hash table, 16 MB, and so gives back most of the memory it holds. The
-next analysis sets the size it asks for again, with an empty table; that took a
-tenth of a second for 512 MB on the machine it was measured on. An analysis with
-16 MB finds the table as it was: only `newgame=1` promises an empty one. After
+starts with the first request. After a minute without one a hash table above
+16 MB is reduced to 16 MB, which gives back most of the memory the engine holds.
+The next analysis sets the size it asks for again, with an empty table; that
+took a tenth of a second for 512 MB on the machine it was measured on. A table
+of 16 MB or less is left as it is: only `newgame=1` promises an empty one. After
 ten minutes without a request the engine ends.
 
 ### `GET /v1/engine/warm`
@@ -1462,7 +1462,7 @@ engine is ready:
 
 An analysis with the same `threads` and `hash` within a minute then sends
 neither and only searches; a later one sets a `hash` above 16 MB again. While an
-analysis runs, the engine is left to it and the answer is
+analysis or another warm-up runs, the engine is left to it and the answer is
 `{"engine":"busy"}`. A warm-up counts as use: the minute and the ten minutes
 start again from it. Bad `threads` or `hash` are `400 bad_request`, as for
 `analyze`; without an engine the answer is `409 no_engine`, and an engine that

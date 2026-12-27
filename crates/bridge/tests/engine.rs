@@ -365,9 +365,11 @@ fn an_engine_that_ignores_stop_is_replaced() {
 #[test]
 fn a_quiet_search_repeats_its_last_lines() {
     let (port, _bridge) = start(Engine::new(fake()));
+    // From before the first line: a loaded machine may read that one only once
+    // the second has come too.
+    let started = Instant::now();
     let mut a = Analysis::open(port, "moves=b2b3&stream=tab1");
     let first = a.line().unwrap();
-    let started = Instant::now();
     assert_eq!(a.line().unwrap(), first);
     assert!(started.elapsed() >= Duration::from_millis(1500), "{:?}", started.elapsed());
 }
@@ -790,32 +792,62 @@ impl Gate {
 
 /// An engine replaced while it starts is not used, neither by the analysis
 /// nor by the warm-up that started it, though nothing looked at the file
-/// meanwhile (#410).
+/// meanwhile (#410). Nor is one replaced while it takes its hash table again,
+/// which it answers with its next `isready`.
 #[test]
-fn an_engine_replaced_while_it_starts_is_not_used() {
+fn an_engine_replaced_while_it_gets_ready_is_not_used() {
     let dir = std::env::temp_dir().join(format!("bridge-replaced-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let toml = dir.join("bridge.toml");
-    let (first, second, third) = (fake_copy(&dir, "gated-a"), fake_copy(&dir, "gated-b"), fake_copy(&dir, "engine-c"));
-    replace(&toml, &engine_line(&first));
+    let chosen = fake_copy(&dir, "engine-c");
+    replace(&toml, &engine_line(&chosen));
     let engine = Engine::following(Arc::new(Watched::new(toml.clone())), Duration::from_secs(3600));
     let (port, bridge) = start(engine);
-    std::thread::scope(|scope| {
-        let gate = Gate::new(&first, 1);
-        let analysis = scope.spawn(|| Analysis::open(port, "depth=1").rest());
-        gate.reached();
-        replace(&toml, &engine_line(&third));
-        gate.open();
-        assert_eq!(analysis.join().unwrap(), Vec::<String>::new(), "the replaced engine searched");
+    // The first `isready` is the handshake's, the second the set-up's.
+    for isready in [1, 2] {
+        let program = fake_copy(&dir, &format!("gated-search-{isready}"));
+        let gate = Gate::new(&program, isready);
+        replace(&toml, &engine_line(&program));
+        std::thread::scope(|scope| {
+            let analysis = scope.spawn(|| Analysis::open(port, "depth=1&hash=64").rest());
+            gate.reached();
+            replace(&toml, &engine_line(&chosen));
+            gate.open();
+            assert_eq!(analysis.join().unwrap(), Vec::<String>::new(), "the replaced engine searched ({isready})");
+        });
 
-        replace(&toml, &engine_line(&second));
-        let gate = Gate::new(&second, 1);
-        let warmed = scope.spawn(|| warm(port, "hash=64"));
+        let program = fake_copy(&dir, &format!("gated-warm-{isready}"));
+        let gate = Gate::new(&program, isready);
+        replace(&toml, &engine_line(&program));
+        std::thread::scope(|scope| {
+            let warmed = scope.spawn(|| warm(port, "hash=64"));
+            gate.reached();
+            replace(&toml, &engine_line(&chosen));
+            gate.open();
+            assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
+        });
+        assert_eq!(bridge.app.engine.held(), (Some(64), true), "the chosen engine is not the one warmed ({isready})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Warm-ups that come while one has the engine leave it to that one: each
+/// would else wait for a start that fails and then try its own (#410).
+#[test]
+fn a_warm_up_leaves_the_engine_to_the_one_that_starts_it() {
+    let dir = std::env::temp_dir().join(format!("bridge-warm-ups-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = fake_copy(&dir, "gated-start");
+    let gate = Gate::new(&program, 1);
+    let (port, _bridge) = start(Engine::new(EngineConfig::new(program, Some(1), Some(16))));
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| warm(port, ""));
         gate.reached();
-        replace(&toml, &engine_line(&third));
+        for _ in 0..5 {
+            assert_eq!(warm(port, ""), (200, r#"{"engine":"busy"}"#.to_string()));
+        }
         gate.open();
-        assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
-        assert_eq!(bridge.app.engine.held(), (Some(64), true), "the chosen engine is not the one warmed");
+        assert_eq!(first.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -390,6 +390,24 @@ struct Inner {
     /// Whether a thread looks after the process in `slot`; changed only while
     /// `slot` is held.
     watched: AtomicBool,
+    /// Whether a warm-up holds `slot`.
+    warming: AtomicBool,
+}
+
+/// Says that a warm-up holds the slot, until it is dropped.
+struct Warming<'a>(&'a AtomicBool);
+
+impl Warming<'_> {
+    fn of(inner: &Inner) -> Warming<'_> {
+        inner.warming.store(true, Ordering::SeqCst);
+        Warming(&inner.warming)
+    }
+}
+
+impl Drop for Warming<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Engine {
@@ -610,13 +628,8 @@ impl Engine {
                 return;
             }
         };
-        // Another engine may have been chosen, or a newer analysis asked for,
-        // while this one started.
-        if !self.is_current(&inner) || inner.turn.load(Ordering::SeqCst) != ticket {
-            inner.superseded(stream, sink);
-            return;
-        }
-        let outcome = inner.run(process, search, ticket, stream, sink);
+        let wanted = || self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket;
+        let outcome = inner.run(process, search, ticket, &wanted, stream, sink);
         process.used = Instant::now();
         if outcome == Outcome::Lost {
             *slot = None;
@@ -625,37 +638,40 @@ impl Engine {
 
     /// Starts the engine's process when none runs, with the threads and hash
     /// of `search` set and the engine ready, so that an analysis asking for
-    /// the same only searches (#110). An analysis running now has the engine:
-    /// nothing is sent to it. A warm-up counts as use for the idle timer.
+    /// the same only searches (#110). An analysis or another warm-up running
+    /// now has the engine: nothing is sent to it. While it gives its hash table
+    /// back nobody has it, and the warm-up waits for that. A warm-up counts as
+    /// use for the idle timer.
     pub fn warm(&self, search: &Search) -> Warmed {
         loop {
             let Some(inner) = self.current() else { return Warmed::NoEngine };
             let mut slot = match inner.slot.try_lock() {
                 Ok(slot) => slot,
                 Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
-                Err(TryLockError::WouldBlock) if self.shared.analyses.load(Ordering::SeqCst) > 0 => {
+                Err(TryLockError::WouldBlock)
+                    if self.shared.analyses.load(Ordering::SeqCst) > 0 || inner.warming.load(Ordering::SeqCst) =>
+                {
                     return Warmed::Busy;
                 }
-                // Another warm-up has it, or it gives its hash table back.
                 Err(TryLockError::WouldBlock) => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
             };
-            let started = self.process(&inner, &mut slot);
-            // Another engine may have been chosen while this one started.
-            if !self.is_current(&inner) {
-                continue;
-            }
-            let p = match started {
-                Ok(p) => p,
-                Err(e) => return Warmed::Failed(e),
+            let _warming = Warming::of(&inner);
+            let ready = self.process(&inner, &mut slot).map(|p| warms(p, &inner.config, search));
+            let warmed = match ready {
+                Ok(true) => Warmed::Ready,
+                Ok(false) => {
+                    *slot = None;
+                    Warmed::Failed("the engine did not say it is ready".into())
+                }
+                Err(e) => Warmed::Failed(e),
             };
-            if warms(p, &inner.config, search) {
-                return Warmed::Ready;
+            // Another engine may have been chosen meanwhile: that one is warmed.
+            if self.is_current(&inner) {
+                return warmed;
             }
-            *slot = None;
-            return Warmed::Failed("the engine did not say it is ready".into());
         }
     }
 
@@ -670,7 +686,7 @@ pub enum Warmed {
     /// The engine's process runs, set to the threads and hash asked for, and
     /// said it is ready.
     Ready,
-    /// An analysis has the engine: nothing was sent.
+    /// An analysis or another warm-up has the engine: nothing was sent.
     Busy,
     NoEngine,
     /// The process could not start or did not say it is ready.
@@ -694,6 +710,7 @@ impl Inner {
             name: Mutex::new(None),
             slot: Mutex::new(None),
             watched: AtomicBool::new(false),
+            warming: AtomicBool::new(false),
         })
     }
 
@@ -749,7 +766,16 @@ impl Inner {
         slot.is_some()
     }
 
-    fn run(&self, p: &mut Process, search: &Search, ticket: u64, stream: &str, sink: &mut dyn Sink) -> Outcome {
+    /// Runs `search` in `p` when it is still `wanted` once `p` is ready.
+    fn run(
+        &self,
+        p: &mut Process,
+        search: &Search,
+        ticket: u64,
+        wanted: &dyn Fn() -> bool,
+        stream: &str,
+        sink: &mut dyn Sink,
+    ) -> Outcome {
         let exited = |p: &mut Process, sink: &mut dyn Sink, when: &str| {
             let ended = p.ended();
             crate::fault!("the engine {} stopped {when}: {ended}", p.program);
@@ -760,6 +786,12 @@ impl Inner {
         let hash_mb = search.hash_mb.unwrap_or(self.config.hash_mb);
         if !p.sync(threads, hash_mb, Some(search)).unwrap_or(false) {
             return exited(p, sink, "before an analysis, not ready");
+        }
+        // Another engine may have been chosen, or a newer analysis asked for,
+        // while this one started or took its hash table again.
+        if !wanted() {
+            self.superseded(stream, sink);
+            return Outcome::Kept;
         }
         if let Some(acknowledgement) = search.acknowledgement() {
             let _ = sink.line(&acknowledgement);
