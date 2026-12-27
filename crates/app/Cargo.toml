@@ -36,6 +36,7 @@ tauri-plugin-clipboard-manager = "=2.3.3"
 tauri-plugin-dialog = "=2.7.3"
 tauri-plugin-notification = "=2.4.0"
 tauri-plugin-opener = "=2.5.5"
+# `desktop/instance.rs` finds this version's window by its name (#408).
 tauri-plugin-single-instance = "=2.4.5"
 # Updates from this repository's GitHub Releases, checked against our own key.
 # TLS through Windows itself (schannel), which needs no C compiler for the

@@ -3,6 +3,8 @@
 //! notification area: such a start opens the flyout. A start by Windows at
 //! sign-in, or after an update, is nobody's wish and stays silent.
 
+use std::ffi::OsStr;
+
 /// The argument Windows starts the app with: from the Run key in the direct
 /// channel, and again after an install in the Store channel. The Store's
 /// startup task passes none, so there [`Activation`] tells.
@@ -19,12 +21,25 @@ pub enum Activation {
     Unknown,
 }
 
+/// Whether Windows made the start, by its `arguments` and, in the Store
+/// channel, by the package's `activation`; the direct channel has none. A
+/// start that cannot be told apart counts as Windows' own, as a window nobody
+/// asked for is worse than none.
+///
+/// Such a start opens nothing, and it ends at once when a bridge already runs:
+/// Windows runs the startup task some seconds after the sign-in, when a person
+/// may have started the bridge already, and a second start by hand opens
+/// oschess.
+pub fn by_windows(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>, activation: Option<Activation>) -> bool {
+    arguments.into_iter().any(|a| a.as_ref() == AUTOSTART_ARG)
+        || matches!(activation, Some(Activation::StartupTask | Activation::Unknown))
+}
+
 /// What is known of a start.
 #[derive(Clone, Copy, Debug)]
-pub struct Start<'a> {
-    pub arguments: &'a [String],
-    /// `None` in the direct channel, which has no package to activate.
-    pub activation: Option<Activation>,
+pub struct Start {
+    /// Not a person's start ([`by_windows`]).
+    pub by_windows: bool,
     /// An installer that the app ran, or the Store, started it again.
     pub after_update: bool,
     /// The start opens something of its own: the first-run wizard or the
@@ -32,19 +47,10 @@ pub struct Start<'a> {
     pub shows: bool,
 }
 
-/// Whether `arguments` say that Windows made the start: the Run key, or the
-/// restart the app registers for a Store install.
-pub fn by_argument(arguments: &[String]) -> bool {
-    arguments.iter().any(|a| a == AUTOSTART_ARG)
-}
-
 /// Whether the start opens the flyout: a person started the app, and nothing
-/// else of it appears. A start that cannot be told apart counts as Windows'
-/// own, as a window nobody asked for is worse than none.
+/// else of it appears.
 pub fn opens_flyout(start: Start) -> bool {
-    let by_windows =
-        by_argument(start.arguments) || matches!(start.activation, Some(Activation::StartupTask | Activation::Unknown));
-    !(by_windows || start.after_update || start.shows)
+    !(start.by_windows || start.after_update || start.shows)
 }
 
 /// A rectangle of the screen, in physical pixels.
@@ -69,33 +75,26 @@ pub fn clock_corner(monitor: Area, work: Area) -> (f64, f64) {
 mod tests {
     use super::*;
 
-    fn start<'a>(arguments: &'a [String], activation: Option<Activation>) -> Start<'a> {
-        Start { arguments, activation, after_update: false, shows: false }
+    const PLAIN: [&str; 1] = ["oschess-bridge.exe"];
+    const RUN_KEY: [&str; 2] = ["oschess-bridge.exe", "--autostart"];
+
+    #[test]
+    fn a_start_by_hand_is_told_from_one_by_windows() {
+        assert!(!by_windows(PLAIN, None), "by hand in the direct channel");
+        assert!(!by_windows(PLAIN, Some(Activation::Other)), "by hand in the Store channel");
+        assert!(by_windows(RUN_KEY, None), "the Run value of the direct channel");
+        assert!(by_windows(RUN_KEY, Some(Activation::Other)), "again after a Store install");
+        assert!(by_windows(PLAIN, Some(Activation::StartupTask)), "the Store's startup task");
+        assert!(by_windows(PLAIN, Some(Activation::Unknown)), "Windows does not say");
     }
 
     #[test]
-    fn a_start_by_hand_opens_the_flyout_in_both_channels() {
-        let plain = ["oschess-bridge.exe".to_string()];
-        assert!(opens_flyout(start(&plain, None)));
-        assert!(opens_flyout(start(&plain, Some(Activation::Other))));
-    }
-
-    #[test]
-    fn a_start_by_windows_stays_silent() {
-        let plain = ["oschess-bridge.exe".to_string()];
-        let run_key = ["oschess-bridge.exe".to_string(), "--autostart".to_string()];
-        assert!(!opens_flyout(start(&run_key, None)), "the Run value of the direct channel");
-        assert!(!opens_flyout(start(&plain, Some(Activation::StartupTask))), "the Store's startup task");
-        assert!(!opens_flyout(start(&plain, Some(Activation::Unknown))), "Windows does not say");
-    }
-
-    #[test]
-    fn a_start_after_an_update_or_with_a_window_of_its_own_stays_as_it_was() {
-        let plain = ["oschess-bridge.exe".to_string()];
-        for activation in [None, Some(Activation::Other)] {
-            assert!(!opens_flyout(Start { after_update: true, ..start(&plain, activation) }));
-            assert!(!opens_flyout(Start { shows: true, ..start(&plain, activation) }));
-        }
+    fn only_a_start_by_hand_with_nothing_else_to_show_opens_the_flyout() {
+        let by_hand = Start { by_windows: false, after_update: false, shows: false };
+        assert!(opens_flyout(by_hand));
+        assert!(!opens_flyout(Start { by_windows: true, ..by_hand }));
+        assert!(!opens_flyout(Start { after_update: true, ..by_hand }), "the installer started it");
+        assert!(!opens_flyout(Start { shows: true, ..by_hand }), "the wizard or the pairing page opens");
     }
 
     #[test]

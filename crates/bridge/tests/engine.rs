@@ -622,6 +622,28 @@ fn replace(path: &Path, text: &str) {
     replace_with(path, text, |_| {});
 }
 
+/// Until it has run, an engine is named as the settings list it (#407): the
+/// build the bridge installed into its data folder by its version, and one
+/// picked elsewhere by its file, even in a folder that looks the same.
+#[test]
+fn an_engine_that_has_not_run_is_named_as_the_settings_list_it() {
+    let dir = std::env::temp_dir().join(format!("bridge-listed-{}", std::process::id()));
+    let data = dir.join("data");
+    let named = |engine: &Path| {
+        std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        std::fs::write(engine, b"").unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let toml = data.join("bridge.toml");
+        std::fs::write(&toml, engine_line(engine)).unwrap();
+        Engine::following(Arc::new(Watched::new(toml)), Duration::from_secs(3600)).name()
+    };
+    let installed = data.join("engines/stockfish-19/stockfish-windows-x86-64-universal.exe");
+    assert_eq!(named(&installed).as_deref(), Some("Stockfish 19"));
+    let elsewhere = dir.join("tools/engines/stockfish-17/stockfish-tuned.exe");
+    assert_eq!(named(&elsewhere).as_deref(), Some("stockfish-tuned"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_engine_follows_bridge_toml() {
     let dir = std::env::temp_dir().join(format!("bridge-follow-{}", std::process::id()));

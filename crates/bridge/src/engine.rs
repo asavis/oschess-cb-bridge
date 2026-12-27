@@ -366,7 +366,8 @@ struct Inner {
     newest_stream: Mutex<String>,
     /// The engine's own name, once it has said it.
     name: Mutex<Option<String>>,
-    /// Its name until then, looked up once ([`Inner::listed_name`]).
+    /// Its name until then ([`Engine::listed_name`]), looked up once, as that
+    /// reads folders.
     listed: OnceLock<String>,
     slot: Mutex<Option<Process>>,
 }
@@ -471,7 +472,14 @@ impl Engine {
     pub fn name(&self) -> Option<String> {
         let inner = self.current()?;
         let said = lock(&inner.name).clone();
-        Some(said.unwrap_or_else(|| inner.listed_name().to_string()))
+        Some(said.unwrap_or_else(|| inner.listed.get_or_init(|| self.listed_name(&inner.config.program)).clone()))
+    }
+
+    /// The name the settings list the engine `program` under (#407). The
+    /// bridge's data folder is the one of the `bridge.toml` the engine follows.
+    fn listed_name(&self, program: &Path) -> String {
+        let data = self.shared.file.as_ref().and_then(|file| file.path().parent());
+        engines::name_at(program, &Roots { bridge_data: data.map(Path::to_path_buf), ..Roots::system() })
     }
 
     /// The configured `Threads` and `Hash` for `/v1/status`, which an analysis
@@ -585,12 +593,6 @@ enum Outcome {
 }
 
 impl Inner {
-    /// The name the settings list the engine under (#407). Finding it reads
-    /// folders, so it is looked up once.
-    fn listed_name(&self) -> &str {
-        self.listed.get_or_init(|| engines::name_at(&self.config.program, &Roots::system()))
-    }
-
     fn start(config: EngineConfig, idle: Duration) -> Arc<Inner> {
         let inner = Arc::new(Inner {
             config,
