@@ -61,3 +61,21 @@ details .code-line { margin-left: 22px; }
 .btn.quiet:disabled { color: var(--fg3); }
 .foot { flex: none; height: 64px; display: flex; align-items: center; gap: 8px; padding: 0 24px; background: var(--layer); border-top: 1px solid var(--stroke); }
 #note { margin-right: 8px; }
+
+/* Narrower than the wizard opens where the screen has the room (#412): the
+   note above the buttons, and «Next» always in the window. */
+@media (max-width: 759px) {
+  .foot { flex-wrap: wrap; height: auto; min-height: 64px; padding: 12px 24px; }
+  #note { order: -1; flex-basis: 100%; margin: 0; }
+  #note:empty { display: none; }
+  .actions { flex-wrap: wrap; }
+}
+@media (max-width: 479px) {
+  .head { padding: 12px 16px; }
+  .steps { padding: 0 16px 12px; }
+  .steps li + li::before { width: 8px; }
+  .body { padding: 0 16px 16px; }
+  .foot { padding: 12px 16px; }
+  /* «Skip» on a line of its own. */
+  .foot .grow { flex-basis: 100%; }
+}

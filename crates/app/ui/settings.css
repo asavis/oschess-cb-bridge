@@ -92,3 +92,12 @@ button.link:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
   .confirm, .port-form { flex-wrap: wrap; }
   .port-form .field { flex: none; }
 }
+/* An upright screen: the menu above the section, the code above its button. */
+@media (max-width: 599px) {
+  body { flex-direction: column; }
+  .side { width: auto; flex-direction: row; flex-wrap: wrap; padding: 8px 8px 0; }
+  .brand { display: none; }
+  .content { min-height: 0; padding: 14px 16px 24px; }
+  .code-line { flex-wrap: wrap; }
+  .code-line .field { flex-basis: 100%; }
+}
