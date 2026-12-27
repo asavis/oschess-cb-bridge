@@ -45,7 +45,7 @@ h1 { font-size: 28px; font-weight: 600; line-height: 36px; margin: 0 0 16px; }
 .row.top > .btn { margin-top: 4px; }
 .row.end { justify-content: flex-end; min-height: 52px; }
 .row > svg { color: var(--fg); }
-.text { flex: 1; min-width: 0; }
+.text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .text .cap12 { margin-top: 2px; }
 .path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .empty-row { color: var(--fg2); font-size: 13px; }
@@ -65,7 +65,7 @@ button.link { background: none; border: 0; padding: 0; font-size: inherit; curso
 button.link:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 /* The third-party notices: the whole text, wrapped, in the section's scroll. */
 .licences { margin: 0; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.notice { position: fixed; right: 24px; bottom: 20px; margin: 0; padding: 10px 14px; border-radius: 6px; background: var(--card); border: 1px solid var(--stroke); box-shadow: 0 8px 16px rgba(0, 0, 0, .14); }
+.notice { position: fixed; right: 24px; bottom: 20px; max-width: calc(100% - 48px); overflow-wrap: anywhere; margin: 0; padding: 10px 14px; border-radius: 6px; background: var(--card); border: 1px solid var(--stroke); box-shadow: 0 8px 16px rgba(0, 0, 0, .14); }
 .row > .bar { width: 120px; flex: none; }
 #update-status:not([hidden]) { display: flex; align-items: flex-start; gap: 6px; margin-top: 8px; font-size: 13px; }
 #update-status > svg { flex: none; margin-top: 2px; }
