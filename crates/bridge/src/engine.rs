@@ -424,10 +424,12 @@ impl Engine {
         Self::fixed(Some(config), Self::often(idle), idle, idle)
     }
 
-    /// [`Engine::new`] which gives its hash table back after `rest` without an
-    /// analysis (tests).
-    pub fn with_rest(config: EngineConfig, rest: Duration) -> Self {
-        Self::fixed(Some(config), Self::often(rest), rest, IDLE)
+    /// The engine, which nobody uses yet, giving its hash table back after
+    /// `rest` without an analysis (tests).
+    pub fn resting_after(mut self, rest: Duration) -> Self {
+        let shared = Arc::get_mut(&mut self.shared).expect("an engine nobody uses yet");
+        (shared.every, shared.rest) = (Self::often(rest), rest);
+        self
     }
 
     /// How often to look for what happens `after` a test's short time.
@@ -615,26 +617,27 @@ impl Engine {
         // The view first: the running search reads it once it sees the newer ticket.
         *lock(&inner.newest_stream) = stream.to_string();
         let ticket = inner.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        // Another engine may be chosen, or a newer analysis asked for, while
+        // this one waits, while the engine starts, and while it is set up:
+        // then this engine is not started and gets nothing more.
+        let wanted = || self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket;
         // Waits while the running search stops.
         let mut slot = lock(&inner.slot);
-        if inner.turn.load(Ordering::SeqCst) != ticket {
+        if !wanted() {
             inner.superseded(stream, sink);
             return;
         }
         let process = match self.process(&inner, &mut slot) {
+            _ if !wanted() => {
+                inner.superseded(stream, sink);
+                return;
+            }
             Ok(p) => p,
             Err(e) => {
                 let _ = sink.line(&error_line("engine_failed", &e));
                 return;
             }
         };
-        // Another engine may be chosen, or a newer analysis asked for, while
-        // this one starts, and while it is set up: then it gets nothing more.
-        let wanted = || self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket;
-        if !wanted() {
-            inner.superseded(stream, sink);
-            return;
-        }
         let outcome = inner.run(process, search, ticket, &wanted, stream, sink);
         process.used = Instant::now();
         if outcome == Outcome::Lost {

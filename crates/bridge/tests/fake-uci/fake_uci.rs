@@ -18,7 +18,8 @@
 //! holds back its answer to the `isready` whose number stands in the file of
 //! its name with the extension `hold`, until that file is gone, and writes one
 //! with the extension `asked` once it waits. The one with the extension
-//! `readies` says how many `isready` it was sent, which ends every set-up.
+//! `readies` says how many `isready` it was sent, which ends every set-up. One
+//! named `gated-exit` then exits with 19 rather than answer.
 //!
 //! Its `nps` tells what it was set to (#58): `Threads` × 10⁹ + `Hash` × 10³ +
 //! how many `Threads` and `Hash` options it has been sent. Its `seldepth` is
@@ -92,6 +93,9 @@ fn main() {
                                 std::fs::write(me.with_extension("asked"), b"").unwrap();
                                 while hold.exists() {
                                     std::thread::sleep(Duration::from_millis(5));
+                                }
+                                if me.file_stem().is_some_and(|name| name == "gated-exit") {
+                                    std::process::exit(19);
                                 }
                             }
                         }
