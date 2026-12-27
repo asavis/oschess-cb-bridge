@@ -833,12 +833,24 @@ fn an_engine_replaced_while_it_gets_ready_is_not_used() {
             let warmed = scope.spawn(|| warm(port, "hash=64"));
             gate.reached();
             replace(&toml, &engine_line(&chosen));
+            assert_eq!(warm(port, "hash=96"), (200, r#"{"engine":"ready"}"#.to_string()));
             gate.open();
-            assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
+            assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"busy"}"#.to_string()));
             assert_eq!(gate.readies(), isready, "the replaced engine was set up for the warm-up");
         });
-        assert_eq!(bridge.app.engine.held(), (Some(64), true), "the chosen engine is not the one warmed ({isready})");
+        // The older warm-up left alone what the newer one had set.
+        assert_eq!(bridge.app.engine.held(), (Some(96), true), "{isready}");
     }
+    let program = fake_copy(&dir, "gated-removed");
+    let gate = Gate::new(&program, 1);
+    replace(&toml, &engine_line(&program));
+    std::thread::scope(|scope| {
+        let warmed = scope.spawn(|| warm(port, "hash=64"));
+        gate.reached();
+        replace(&toml, "port = 39581\n");
+        gate.open();
+        assert_eq!(warmed.join().unwrap().0, 409, "no engine is chosen any more");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

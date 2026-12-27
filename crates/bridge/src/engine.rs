@@ -358,6 +358,9 @@ struct Shared {
     /// The analyses running now, and when the newest began (#61).
     analyses: AtomicUsize,
     began: Mutex<Option<Instant>>,
+    /// How many analyses were asked for and warm-ups got the engine, by which
+    /// a warm-up that waited sees whether a newer request came first (#410).
+    uses: AtomicU64,
 }
 
 /// Counts an analysis while it runs.
@@ -449,6 +452,7 @@ impl Engine {
             current: Mutex::new(current),
             analyses: AtomicUsize::new(0),
             began: Mutex::new(None),
+            uses: AtomicU64::new(0),
         };
         Engine { shared: Arc::new(shared) }
     }
@@ -474,6 +478,7 @@ impl Engine {
             current: Mutex::default(),
             analyses: AtomicUsize::new(0),
             began: Mutex::new(None),
+            uses: AtomicU64::new(0),
         };
         let engine = Engine { shared: Arc::new(shared) };
         engine.current();
@@ -611,6 +616,7 @@ impl Engine {
     /// `{"superseded":true}`, one from the same view ends it without a line.
     pub fn analyze(&self, search: &Search, stream: &str, sink: &mut dyn Sink) {
         self.shared.analyses.fetch_add(1, Ordering::SeqCst);
+        self.shared.uses.fetch_add(1, Ordering::SeqCst);
         *lock(&self.shared.began) = Some(Instant::now());
         let _running = Running(&self.shared);
         let Some(inner) = self.current() else {
@@ -652,41 +658,53 @@ impl Engine {
     /// of `search` set and the engine ready, so that an analysis asking for
     /// the same only searches (#110). An analysis or another warm-up running
     /// now has the engine: nothing is sent to it. While it gives its hash table
-    /// back nobody has it, and the warm-up waits for that. A warm-up counts as
-    /// use for the idle timer.
+    /// back nobody has it, and the warm-up waits for that. An engine replaced
+    /// meanwhile is not warmed, and neither is the one chosen instead, which a
+    /// newer request may have set up (#410). A warm-up counts as use for the
+    /// idle timer.
     pub fn warm(&self, search: &Search) -> Warmed {
-        loop {
-            let Some(inner) = self.current() else { return Warmed::NoEngine };
-            let mut slot = match inner.slot.try_lock() {
-                Ok(slot) => slot,
-                Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+        let uses = self.shared.uses.load(Ordering::SeqCst);
+        let Some(inner) = self.current() else { return Warmed::NoEngine };
+        let mut slot = loop {
+            match inner.slot.try_lock() {
+                Ok(slot) => break slot,
+                Err(TryLockError::Poisoned(slot)) => break slot.into_inner(),
                 Err(TryLockError::WouldBlock)
                     if self.shared.analyses.load(Ordering::SeqCst) > 0 || inner.warming.load(Ordering::SeqCst) =>
                 {
                     return Warmed::Busy;
                 }
-                Err(TryLockError::WouldBlock) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-            };
-            let _warming = Warming::of(&inner);
-            // Another engine may be chosen while this one starts, and while it
-            // is set up: then that one is warmed.
-            let ready = match self.process(&inner, &mut slot) {
-                _ if !self.is_current(&inner) => continue,
-                Ok(p) => warms(p, &inner.config, search),
-                Err(e) => return Warmed::Failed(e),
-            };
-            if !self.is_current(&inner) {
-                continue;
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
             }
-            if ready {
-                return Warmed::Ready;
-            }
-            *slot = None;
-            return Warmed::Failed("the engine did not say it is ready".into());
+        };
+        let _warming = Warming::of(&inner);
+        // A newer request that used the engine while this one waited set it up.
+        if self.shared.uses.fetch_add(1, Ordering::SeqCst) != uses {
+            return Warmed::Busy;
         }
+        // Another engine may be chosen while this one waits, while the engine
+        // starts, and while it is set up.
+        if !self.is_current(&inner) {
+            return self.replaced();
+        }
+        let ready = match self.process(&inner, &mut slot) {
+            _ if !self.is_current(&inner) => return self.replaced(),
+            Ok(p) => warms(p, &inner.config, search),
+            Err(e) => return Warmed::Failed(e),
+        };
+        if !self.is_current(&inner) {
+            return self.replaced();
+        }
+        if ready {
+            return Warmed::Ready;
+        }
+        *slot = None;
+        Warmed::Failed("the engine did not say it is ready".into())
+    }
+
+    /// What a warm-up answers whose engine was replaced.
+    fn replaced(&self) -> Warmed {
+        if self.is_configured() { Warmed::Busy } else { Warmed::NoEngine }
     }
 
     fn is_current(&self, inner: &Arc<Inner>) -> bool {
@@ -700,7 +718,8 @@ pub enum Warmed {
     /// The engine's process runs, set to the threads and hash asked for, and
     /// said it is ready.
     Ready,
-    /// An analysis or another warm-up has the engine: nothing was sent.
+    /// An analysis or another warm-up has the engine, or another engine was
+    /// chosen meanwhile: that one was not set up.
     Busy,
     NoEngine,
     /// The process could not start or did not say it is ready.
