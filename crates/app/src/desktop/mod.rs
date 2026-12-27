@@ -40,15 +40,31 @@ pub(crate) fn channel() -> &'static Channel {
     CHANNEL.get_or_init(package::channel)
 }
 
-/// Starts the app again with the argument of a start by Windows, for this
-/// process to end ([`launch::lacks_argument`]); whether that worked.
-fn start_with_argument() -> bool {
+/// Starts the app again with the argument of a start by Windows and ends this
+/// process ([`launch::lacks_argument`]). It never goes on without the
+/// argument: a running bridge would open oschess for it.
+fn start_with_argument() -> ! {
     let started = std::env::current_exe()
         .and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).arg(AUTOSTART_ARG).spawn());
-    if let Err(e) = &started {
-        bridge::log!("the start by Windows does not pass its argument on: {e}");
+    match started {
+        Ok(_) => std::process::exit(0),
+        Err(e) => cannot_start(format!("the app cannot start again as started by Windows: {e}"), line!()),
     }
-    started.is_ok()
+}
+
+/// Logs and reports the failure `line` met at the source line `at`, and ends
+/// the app.
+fn cannot_start(line: String, at: u32) -> ! {
+    // The log may not be open yet: the app can fail before the bridge
+    // starts.
+    if let Ok(dir) = bridge::start::data_dir() {
+        bridge::log::open(&dir);
+    }
+    bridge::log!("{line}");
+    // Filed and sent before the exit: nothing sends it after (#342).
+    let fingerprint = format!("{}:{at}", diagnostics::source_file(file!()));
+    reporting::file_at_exit(Report { opening: None, kind: Kind::Error, message: line, tags: vec![], fingerprint });
+    std::process::exit(1);
 }
 
 pub fn run() {
@@ -58,8 +74,8 @@ pub fn run() {
     let strings = Strings::new(prefs.language(system::display_language()));
     let arguments: Vec<_> = std::env::args_os().collect();
     let activation = channel().is_store().then(package::activation);
-    if launch::lacks_argument(&arguments, activation) && start_with_argument() {
-        return;
+    if launch::lacks_argument(&arguments, activation) {
+        start_with_argument();
     }
     let by_windows = launch::by_windows(&arguments, activation);
     let context = tauri::generate_context!();
@@ -167,25 +183,7 @@ pub fn run() {
                 api.prevent_exit();
             }
         }),
-        Err(e) => {
-            // The log may not be open yet: the app can fail before the bridge
-            // starts.
-            if let Ok(dir) = bridge::start::data_dir() {
-                bridge::log::open(&dir);
-            }
-            let line = format!("the app cannot start: {e}");
-            bridge::log!("{line}");
-            // Filed and sent before the exit: nothing sends it after (#342).
-            let fingerprint = format!("{}:{}", diagnostics::source_file(file!()), line!());
-            reporting::file_at_exit(Report {
-                opening: None,
-                kind: Kind::Error,
-                message: line,
-                tags: vec![],
-                fingerprint,
-            });
-            std::process::exit(1);
-        }
+        Err(e) => cannot_start(format!("the app cannot start: {e}"), line!()),
     }
 }
 

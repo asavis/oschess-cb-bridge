@@ -121,7 +121,7 @@ pub fn find(roots: &Roots) -> Vec<Found> {
 /// without `.exe`, as the list names an engine by its file. Both the settings
 /// and `/v1/status` of an engine that has not run yet (#407) name it so.
 pub fn name_of(chosen: &Path, found: &[Found]) -> String {
-    match found.iter().find(|f| f.path.as_os_str() == chosen.as_os_str()) {
+    match found.iter().find(|f| f.path == chosen) {
         Some(f) => f.name.clone(),
         None => {
             let path = chosen.to_string_lossy();

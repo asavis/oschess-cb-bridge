@@ -19,7 +19,7 @@ pub use uci::HANDSHAKE;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chesscore::{Board, Move, Piece, Square};
@@ -366,9 +366,6 @@ struct Inner {
     newest_stream: Mutex<String>,
     /// The engine's own name, once it has said it.
     name: Mutex<Option<String>>,
-    /// Its name until then ([`Engine::listed_name`]), looked up once, as that
-    /// reads folders.
-    listed: OnceLock<String>,
     slot: Mutex<Option<Process>>,
 }
 
@@ -472,11 +469,12 @@ impl Engine {
     pub fn name(&self) -> Option<String> {
         let inner = self.current()?;
         let said = lock(&inner.name).clone();
-        Some(said.unwrap_or_else(|| inner.listed.get_or_init(|| self.listed_name(&inner.config.program)).clone()))
+        Some(said.unwrap_or_else(|| self.listed_name(&inner.config.program)))
     }
 
-    /// The name the settings list the engine `program` under (#407). The
-    /// bridge's data folder is the one of the `bridge.toml` the engine follows.
+    /// The name the settings list the engine `program` under (#407), looked up
+    /// each time, as an install can change it. The bridge's data folder is the
+    /// one of the `bridge.toml` the engine follows.
     fn listed_name(&self, program: &Path) -> String {
         let data = self.shared.file.as_ref().and_then(|file| file.path().parent());
         let roots = Roots { bridge_data: data.map(Path::to_path_buf), ..Roots::system() };
@@ -601,7 +599,6 @@ impl Inner {
             turn: AtomicU64::new(0),
             newest_stream: Mutex::new(String::new()),
             name: Mutex::new(None),
-            listed: OnceLock::new(),
             slot: Mutex::new(None),
         });
         let reaper = Arc::downgrade(&inner);

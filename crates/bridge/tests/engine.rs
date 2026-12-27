@@ -648,6 +648,17 @@ fn an_engine_that_has_not_run_is_named_as_the_settings_list_it() {
         std::os::unix::fs::symlink(&installed, &alias).unwrap();
         assert_eq!(named(&alias).as_deref(), Some("picked"));
     }
+    // One running bridge follows a removal and an install at the same path,
+    // however the path is written.
+    let toml = data.join("bridge.toml");
+    std::fs::write(&toml, engine_line(&data.join("engines/./stockfish-19").join(installed.file_name().unwrap())))
+        .unwrap();
+    let engine = Engine::following(Arc::new(Watched::new(toml)), Duration::from_secs(3600));
+    assert_eq!(engine.name().as_deref(), Some("Stockfish 19"));
+    std::fs::remove_file(&installed).unwrap();
+    assert_eq!(engine.name().as_deref(), Some("stockfish-windows-x86-64-universal"));
+    std::fs::write(&installed, b"").unwrap();
+    assert_eq!(engine.name().as_deref(), Some("Stockfish 19"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
