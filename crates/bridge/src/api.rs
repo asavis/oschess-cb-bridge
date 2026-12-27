@@ -223,8 +223,8 @@ fn status(app: &App) -> Response {
         .done();
     let features = json::array(FEATURES.iter().map(|f| format!("\"{f}\"")));
     let bridge = Obj::new().str("version", app.version).num("api", API_VERSION).raw("features", &features).done();
-    let engine = match (app.engine.name(), app.engine.defaults()) {
-        (Some(name), Some((threads, hash_mb))) => {
+    let engine = match app.engine.chosen() {
+        Some(engine::Chosen { name, threads, hash_mb }) => {
             let limits = engine::limits();
             // The defaults are within the limits already (`EngineConfig::new`).
             let range = |default: u32, max: u32| {
@@ -238,7 +238,7 @@ fn status(app: &App) -> Response {
                 .raw("search", &json::array(engine::NARROWING.iter().map(|p| json::string(p))))
                 .done()
         }
-        _ => "null".to_string(),
+        None => "null".to_string(),
     };
     let mut body = Obj::new().raw("bridge", &bridge).raw("databases", &dbs).raw("engine", &engine);
     // The downloads running or queued, together.

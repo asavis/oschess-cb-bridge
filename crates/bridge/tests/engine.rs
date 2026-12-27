@@ -662,6 +662,43 @@ fn an_engine_that_has_not_run_is_named_as_the_settings_list_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What the status says of the engine is of one engine, also when another is
+/// chosen while its name is looked up among many (#407).
+#[test]
+fn the_status_never_mixes_two_engines() {
+    let dir = std::env::temp_dir().join(format!("bridge-mixed-{}", std::process::id()));
+    let installed = dir.join("engines/stockfish-19");
+    std::fs::create_dir_all(&installed).unwrap();
+    for i in 0..60 {
+        std::fs::write(installed.join(format!("stockfish-{i:02}.exe")), b"").unwrap();
+    }
+    let toml = dir.join("bridge.toml");
+    let choose = |engine: &Path, hash: u32| {
+        replace(&toml, &engine_line(engine).replace("engine_hash = 16", &format!("engine_hash = {hash}")));
+    };
+    let (listed, picked) = (installed.join("stockfish-59.exe"), dir.join("picked.exe"));
+    choose(&listed, 16);
+    let engine = Engine::following(Arc::new(Watched::new(toml.clone())), Duration::from_secs(3600));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..100 {
+                choose(&picked, 64);
+                engine.is_configured();
+                choose(&listed, 16);
+                engine.is_configured();
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let chosen = engine.chosen().expect("an engine is always chosen");
+            let pair = (chosen.name.as_str(), chosen.hash_mb);
+            assert!([("Stockfish 19", 16), ("picked", 64)].contains(&pair), "{pair:?}");
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_engine_follows_bridge_toml() {
     let dir = std::env::temp_dir().join(format!("bridge-follow-{}", std::process::id()));
