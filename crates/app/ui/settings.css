@@ -41,18 +41,18 @@ h1 { font-size: 28px; font-weight: 600; line-height: 36px; margin: 0 0 16px; }
 #folders > .row:first-child { border-top: 0; }
 .row.top { align-items: flex-start; flex-wrap: wrap; }
 /* A line of its own under a row's text, aligned with it past the icon. */
-.row .wide { flex-basis: calc(100% - 34px); margin: 0 0 0 34px; }
+.row .wide { flex-basis: calc(100% - 34px); min-width: 0; margin: 0 0 0 34px; }
 .row.top > .btn { margin-top: 4px; }
 .row.end { justify-content: flex-end; min-height: 52px; }
 .row > svg { color: var(--fg); }
-.text { flex: 1; min-width: 0; }
+.text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .text .cap12 { margin-top: 2px; }
 .path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .empty-row { color: var(--fg2); font-size: 13px; }
 
 .warning { display: flex; align-items: center; gap: 6px; color: var(--warn); margin-top: 4px; }
 .code-line, .confirm, .port-form { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
-.code-line .field { flex: 1; font-size: 13px; white-space: nowrap; overflow: hidden; }
+.code-line .field { flex: 1; height: auto; min-height: 32px; padding: 6px 10px; font-size: 13px; overflow-wrap: anywhere; }
 .port-form .field { width: 110px; }
 .error { margin-top: 6px; }
 
@@ -65,7 +65,7 @@ button.link { background: none; border: 0; padding: 0; font-size: inherit; curso
 button.link:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 /* The third-party notices: the whole text, wrapped, in the section's scroll. */
 .licences { margin: 0; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-.notice { position: fixed; right: 24px; bottom: 20px; margin: 0; padding: 10px 14px; border-radius: 6px; background: var(--card); border: 1px solid var(--stroke); box-shadow: 0 8px 16px rgba(0, 0, 0, .14); }
+.notice { position: fixed; right: 24px; bottom: 20px; max-width: calc(100% - 48px); overflow-wrap: anywhere; margin: 0; padding: 10px 14px; border-radius: 6px; background: var(--card); border: 1px solid var(--stroke); box-shadow: 0 8px 16px rgba(0, 0, 0, .14); }
 .row > .bar { width: 120px; flex: none; }
 #update-status:not([hidden]) { display: flex; align-items: flex-start; gap: 6px; margin-top: 8px; font-size: 13px; }
 #update-status > svg { flex: none; margin-top: 2px; }
@@ -81,3 +81,23 @@ button.link:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 #install-progress { margin: 6px 2px 12px; }
 #engine-checking:not([hidden]) { display: flex; align-items: center; gap: 6px; margin: 6px 2px 12px; }
 .btn.quiet { background: none; border-color: transparent; color: var(--accent-text); }
+
+/* Narrower than the settings' smallest size: only where the screen has no more
+   room (#412). */
+@media (max-width: 759px) {
+  .side { width: 196px; }
+  /* What does not fit beside a row's text goes under it. */
+  .row { flex-wrap: wrap; justify-content: flex-end; }
+  .text { flex-basis: 200px; }
+  .confirm, .port-form { flex-wrap: wrap; }
+  .port-form .field { flex: none; }
+}
+/* An upright screen: the menu above the section, the code above its button. */
+@media (max-width: 599px) {
+  body { flex-direction: column; }
+  .side { width: auto; flex-direction: row; flex-wrap: wrap; padding: 8px 8px 0; }
+  .brand { display: none; }
+  .content { min-height: 0; padding: 14px 16px 24px; }
+  .code-line { flex-wrap: wrap; }
+  .code-line .field { flex-basis: 100%; }
+}

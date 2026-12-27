@@ -61,3 +61,33 @@ details .code-line { margin-left: 22px; }
 .btn.quiet:disabled { color: var(--fg3); }
 .foot { flex: none; height: 64px; display: flex; align-items: center; gap: 8px; padding: 0 24px; background: var(--layer); border-top: 1px solid var(--stroke); }
 #note { margin-right: 8px; }
+#note:empty { display: none; }
+.go { display: flex; gap: 8px; margin-left: auto; }
+
+/* Narrower than the wizard opens where the screen has the room (#412): the
+   note above the buttons, and «Next» always in the window. */
+@media (max-width: 759px) {
+  .foot { flex-wrap: wrap; height: auto; min-height: 64px; padding: 12px 24px; }
+  #note { order: -1; flex-basis: 100%; margin: 0; }
+  .actions { flex-wrap: wrap; }
+}
+@media (max-width: 479px) {
+  .head { padding: 12px 16px; }
+  .steps { flex-wrap: wrap; padding: 0 16px 12px; }
+  .steps li + li::before { width: 8px; }
+  .body { padding: 0 16px 16px; }
+  .foot { padding: 12px 16px; }
+}
+/* Too low for the header, the step and the buttons at once: the page scrolls
+   as a whole, the note and «Skip» with it, and the other buttons stay at the
+   window's bottom. */
+@media (max-height: 479px) {
+  html { scroll-padding-bottom: 50px; } /* a focused control comes above them */
+  body { height: auto; min-height: 100vh; overflow: visible; }
+  .body { flex: 1 0 auto; overflow: visible; }
+  .foot { display: contents; }
+  .foot .grow { display: none; }
+  #note { order: 0; flex: none; margin: 0 24px 4px; }
+  #skip { align-self: flex-start; margin: 0 12px 8px; }
+  .go { position: sticky; bottom: 0; justify-content: flex-end; margin: 0; padding: 8px 16px; background: var(--layer); border-top: 1px solid var(--stroke); }
+}

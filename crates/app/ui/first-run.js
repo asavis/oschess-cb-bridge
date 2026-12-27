@@ -160,6 +160,7 @@ function show(name) {
   document.getElementById('back').hidden = last || at === 0;
   for (const id of ['close', 'open']) document.getElementById(id).hidden = !last;
   document.querySelector('.body').scrollTop = 0;
+  scrollTo(0, 0); // a low window scrolls as a whole
   footer();
   if (last) pair();
 }
