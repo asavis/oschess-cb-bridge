@@ -63,8 +63,8 @@ const MAX_FOUND: usize = 100;
 pub fn find(roots: &Roots) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     let mut add = |f: Found| {
-        let key = canonical(&f.path);
-        let known = found.iter().any(|g| canonical(&g.path) == key);
+        let key = std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
+        let known = found.iter().any(|g| std::fs::canonicalize(&g.path).unwrap_or_else(|_| g.path.clone()) == key);
         if !known && found.len() < MAX_FOUND && f.path.is_file() {
             found.push(f);
         }
@@ -117,18 +117,17 @@ pub fn find(roots: &Roots) -> Vec<Found> {
     found
 }
 
-/// The name of the engine at `path` before it says its own (#407): the one
-/// [`find`] lists it under, else its file's.
-pub fn name_at(path: &Path, roots: &Roots) -> String {
-    let key = canonical(path);
-    match find(roots).into_iter().find(|f| canonical(&f.path) == key) {
-        Some(listed) => listed.name,
-        None => path.file_stem().map_or_else(|| "engine".into(), |s| s.to_string_lossy().into_owned()),
+/// The name of the `chosen` engine: as `found` names it, else after its file
+/// without `.exe`, as the list names an engine by its file. Both the settings
+/// and `/v1/status` of an engine that has not run yet (#407) name it so.
+pub fn name_of(chosen: &Path, found: &[Found]) -> String {
+    match found.iter().find(|f| f.path.as_os_str() == chosen.as_os_str()) {
+        Some(f) => f.name.clone(),
+        None => {
+            let path = chosen.to_string_lossy();
+            path.rsplit(['\\', '/']).next().unwrap_or(&path).trim_end_matches(".exe").to_string()
+        }
     }
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The files directly in `folder`, sorted; none when it cannot be read.
@@ -257,17 +256,17 @@ mod tests {
             bridge_data: Some(t.0.join("oschess-bridge")),
         };
         let installed = t.file("oschess-bridge/engines/stockfish-19/stockfish-windows-x86-64-universal.exe", b"");
-        assert_eq!(name_at(&installed, &roots), "Stockfish 19", "one the bridge installed");
+        assert_eq!(name_of(&installed, &find(&roots)), "Stockfish 19", "one the bridge installed");
         let folder = "Program Files/Common Files/ChessBase/Engines.x64/Stockfish 17.1";
         let found = t.file(&format!("{folder}/stockfish-windows-x86-64-avx2.exe"), b"");
-        assert_eq!(name_at(&found, &roots), "Stockfish 17.1", "one found in a folder");
+        assert_eq!(name_of(&found, &find(&roots)), "Stockfish 17.1", "one found in a folder");
         let lc0 = t.file("Tools/lc0.exe", b"");
-        assert_eq!(name_at(&lc0, &roots), "lc0", "one picked by its file");
+        assert_eq!(name_of(&lc0, &find(&roots)), "lc0", "one picked by its file");
         let own = t.file("Tools/engines/stockfish-17/stockfish-tuned.exe", b"");
-        assert_eq!(name_at(&own, &roots), "stockfish-tuned", "one picked in a folder like the bridge's own");
+        assert_eq!(name_of(&own, &find(&roots)), "stockfish-tuned", "one picked in a folder like the bridge's own");
         t.file("AppData/ChessBase/Engines.UCI/Lc0.uci", uci("Lc0 0.31", &lc0).as_bytes());
-        assert_eq!(name_at(&lc0, &roots), "Lc0 0.31", "one added to ChessBase by hand");
-        assert_eq!(name_at(&t.0.join("Tools/gone.exe"), &roots), "gone", "one that is not there");
+        assert_eq!(name_of(&lc0, &find(&roots)), "Lc0 0.31", "one added to ChessBase by hand");
+        assert_eq!(name_of(&t.0.join("Tools/gone.exe"), &find(&roots)), "gone", "one that is not there");
     }
 
     #[test]

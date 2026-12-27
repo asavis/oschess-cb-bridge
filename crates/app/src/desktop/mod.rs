@@ -6,7 +6,6 @@ mod autostart;
 mod commands;
 mod engine_updates;
 mod faults;
-mod instance;
 mod notices;
 mod package;
 mod reporting;
@@ -41,31 +40,35 @@ pub(crate) fn channel() -> &'static Channel {
     CHANNEL.get_or_init(package::channel)
 }
 
+/// Starts the app again with the argument of a start by Windows, for this
+/// process to end ([`launch::lacks_argument`]); whether that worked.
+fn start_with_argument() -> bool {
+    let started = std::env::current_exe()
+        .and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).arg(AUTOSTART_ARG).spawn());
+    if let Err(e) = &started {
+        bridge::log!("the start by Windows does not pass its argument on: {e}");
+    }
+    started.is_ok()
+}
+
 pub fn run() {
     crate::diagnostics::install_runtime_logger();
     log_panics();
     let prefs = bridge::start::data_dir().ok().map(|dir| crate::prefs::load(&dir)).unwrap_or_default();
     let strings = Strings::new(prefs.language(system::display_language()));
-    let by_windows = launch::by_windows(std::env::args_os(), channel().is_store().then(package::activation));
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let activation = channel().is_store().then(package::activation);
+    if launch::lacks_argument(&arguments, activation) && start_with_argument() {
+        return;
+    }
+    let by_windows = launch::by_windows(&arguments, activation);
     let context = tauri::generate_context!();
     let mut builder = tauri::Builder::default()
-        // First: a start by Windows while a bridge runs ends here, as the
-        // running one would open oschess for it (#408).
-        .plugin(
-            tauri::plugin::Builder::<tauri::Wry>::new("silent-start")
-                .setup(move |app, _api| {
-                    if by_windows && instance::running(&app.config().identifier) {
-                        app.cleanup_before_exit();
-                        std::process::exit(0);
-                    }
-                    Ok(())
-                })
-                .build(),
-        )
-        // Next: a second start hands over to this one and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // A second start before this one finished starting has nothing to open yet.
-            if app.try_state::<Arc<Shared>>().is_some() {
+        // First: a second start hands over to this one and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A second start before this one finished starting has nothing to
+            // open yet, and one by Windows opens nothing (#408).
+            if app.try_state::<Arc<Shared>>().is_some() && !launch::by_argument(&args) {
                 commands::open_oschess_now(app);
             }
         }))

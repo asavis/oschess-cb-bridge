@@ -7,7 +7,8 @@ use std::ffi::OsStr;
 
 /// The argument Windows starts the app with: from the Run key in the direct
 /// channel, and again after an install in the Store channel. The Store's
-/// startup task passes none, so there [`Activation`] tells.
+/// startup task passes none, so there [`Activation`] tells, and the app adds it
+/// ([`lacks_argument`]).
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 /// How Windows activated the Store's package.
@@ -21,18 +22,29 @@ pub enum Activation {
     Unknown,
 }
 
+/// Whether `arguments` say that Windows made the start.
+pub fn by_argument(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> bool {
+    arguments.into_iter().any(|a| a.as_ref() == AUTOSTART_ARG)
+}
+
 /// Whether Windows made the start, by its `arguments` and, in the Store
 /// channel, by the package's `activation`; the direct channel has none. A
 /// start that cannot be told apart counts as Windows' own, as a window nobody
 /// asked for is worse than none.
-///
-/// Such a start opens nothing, and it ends at once when a bridge already runs:
-/// Windows runs the startup task some seconds after the sign-in, when a person
-/// may have started the bridge already, and a second start by hand opens
-/// oschess.
 pub fn by_windows(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>, activation: Option<Activation>) -> bool {
-    arguments.into_iter().any(|a| a.as_ref() == AUTOSTART_ARG)
-        || matches!(activation, Some(Activation::StartupTask | Activation::Unknown))
+    by_argument(arguments) || matches!(activation, Some(Activation::StartupTask | Activation::Unknown))
+}
+
+/// Whether Windows made the start and its `arguments` do not say so. The app
+/// then starts itself again with [`AUTOSTART_ARG`]: Windows runs the startup
+/// task some seconds after the sign-in, when a person may have started the
+/// bridge already. The arguments are all a running bridge learns of a second
+/// start, and for one by hand it opens oschess.
+pub fn lacks_argument(
+    arguments: impl IntoIterator<Item = impl AsRef<OsStr>> + Clone,
+    activation: Option<Activation>,
+) -> bool {
+    !by_argument(arguments.clone()) && by_windows(arguments, activation)
 }
 
 /// What is known of a start.
@@ -86,6 +98,19 @@ mod tests {
         assert!(by_windows(RUN_KEY, Some(Activation::Other)), "again after a Store install");
         assert!(by_windows(PLAIN, Some(Activation::StartupTask)), "the Store's startup task");
         assert!(by_windows(PLAIN, Some(Activation::Unknown)), "Windows does not say");
+    }
+
+    /// The running bridge tells a second start by its arguments alone, so a
+    /// start by Windows has the argument, once, whatever ran first.
+    #[test]
+    fn a_start_by_windows_reaches_a_running_bridge_with_its_argument() {
+        for activation in [Activation::StartupTask, Activation::Unknown] {
+            assert!(lacks_argument(PLAIN, Some(activation)));
+            assert!(!lacks_argument(RUN_KEY, Some(activation)), "{activation:?}: started again only once");
+        }
+        assert!(!lacks_argument(PLAIN, None) && !by_argument(PLAIN), "by hand in the direct channel");
+        assert!(!lacks_argument(PLAIN, Some(Activation::Other)), "by hand in the Store channel");
+        assert!(!lacks_argument(RUN_KEY, None) && by_argument(RUN_KEY), "the Run value");
     }
 
     #[test]

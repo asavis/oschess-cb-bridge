@@ -641,6 +641,13 @@ fn an_engine_that_has_not_run_is_named_as_the_settings_list_it() {
     assert_eq!(named(&installed).as_deref(), Some("Stockfish 19"));
     let elsewhere = dir.join("tools/engines/stockfish-17/stockfish-tuned.exe");
     assert_eq!(named(&elsewhere).as_deref(), Some("stockfish-tuned"));
+    // The settings show another path to the same build as an engine of its own.
+    #[cfg(unix)]
+    {
+        let alias = dir.join("tools/picked.exe");
+        std::os::unix::fs::symlink(&installed, &alias).unwrap();
+        assert_eq!(named(&alias).as_deref(), Some("picked"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

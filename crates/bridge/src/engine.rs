@@ -479,7 +479,8 @@ impl Engine {
     /// bridge's data folder is the one of the `bridge.toml` the engine follows.
     fn listed_name(&self, program: &Path) -> String {
         let data = self.shared.file.as_ref().and_then(|file| file.path().parent());
-        engines::name_at(program, &Roots { bridge_data: data.map(Path::to_path_buf), ..Roots::system() })
+        let roots = Roots { bridge_data: data.map(Path::to_path_buf), ..Roots::system() };
+        engines::name_of(program, &engines::find(&roots))
     }
 
     /// The configured `Threads` and `Hash` for `/v1/status`, which an analysis

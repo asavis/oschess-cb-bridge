@@ -54,8 +54,9 @@ they use the same port.
    Its last screen, «All set», opens your default browser on the oschess
    Library with the pairing link.
 5. The browser asks whether oschess may reach other programs on your computer.
-   Choose **Allow**: the bridge is one, and this lets the page reach it. The Library's ChessBase section connects, and the tray mark's
-   tooltip says how many databases are ready.
+   Choose **Allow**: the bridge is one, and this lets the page reach it. The
+   Library's ChessBase section connects, and the tray mark's tooltip says how
+   many databases are ready.
 
 If you chose **Block**, or take the permission back later, the ChessBase
 section says so. Allow it again in the site's settings (the icon to the left of
