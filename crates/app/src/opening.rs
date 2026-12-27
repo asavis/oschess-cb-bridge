@@ -361,6 +361,14 @@ pub fn on_a_screen(window: Rect, screens: &[Rect]) -> bool {
     })
 }
 
+/// The smallest size of a window that is to be `wanted` at least and was
+/// `opened` at a size its screen has room for, which may be less: width and
+/// height, in logical pixels.
+pub fn smallest_size(wanted: (f64, f64), opened: (f64, f64)) -> (f64, f64) {
+    // Rounded down: a fraction more would make the window grow at once.
+    (wanted.0.min(opened.0.floor()), wanted.1.min(opened.1.floor()))
+}
+
 /// What the WebView2 loader answered when the app started (#389): the WebView2
 /// Runtime's version, or why none was found (`tauri::webview_version()`).
 /// Tauri asks the same once, as it starts, and keeps the answer: with no
@@ -657,6 +665,15 @@ mod tests {
         // Only its bottom on a screen: the title bar is out of reach.
         assert!(!on_a_screen((100, -660, 960, 680), &screens));
         assert!(!on_a_screen((100, 100, 960, 680), &[]));
+    }
+
+    /// The settings' smallest size holds only where the screen has the room.
+    #[test]
+    fn a_windows_smallest_size_is_never_more_than_it_opened_with() {
+        let wanted = (760.0, 520.0);
+        assert_eq!(smallest_size(wanted, (960.0, 680.0)), wanted);
+        assert_eq!(smallest_size(wanted, (960.0, 469.5)), (760.0, 469.0), "1920 × 1080 at 200 %");
+        assert_eq!(smallest_size(wanted, (617.14, 680.0)), (617.0, 520.0), "1080 × 1920 at 175 %");
     }
 
     #[test]

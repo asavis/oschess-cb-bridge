@@ -98,6 +98,8 @@ struct Spec {
     page: &'static str,
     query: String,
     title: String,
+    /// The smallest size a user may give it, on a screen with room for that.
+    smallest: Option<(f64, f64)>,
     configure: fn(Builder<'_>) -> Builder<'_>,
 }
 
@@ -121,14 +123,20 @@ fn spawn_window(app: &AppHandle, spec: Spec) {
             std::future::pending::<()>().await;
         }
         match build_window(&app, &spec, attempt) {
-            Ok(_) => {
+            Ok(window) => {
                 let state = shared(&app);
                 state.openings.built(&spec.label, attempt, Instant::now());
                 // The worker has a handle. The event loop processes our marker
                 // after the queued native creation, even when WebView2 fails.
                 let label = spec.label.clone();
-                if let Err(e) = app.run_on_main_thread(move || state.openings.created(&label, attempt, Instant::now()))
-                {
+                if let Err(e) = app.run_on_main_thread(move || {
+                    state.openings.created(&label, attempt, Instant::now());
+                    if let Some(smallest) = spec.smallest
+                        && let Err(e) = limit(&window, smallest)
+                    {
+                        bridge::log!("the {label} window has no smallest size: {e}");
+                    }
+                }) {
                     bridge::log!("the {} window creation checkpoint: {e}", spec.label);
                 }
                 if let Some(flyout) = spec.flyout {
@@ -226,6 +234,16 @@ fn build_window(app: &AppHandle, spec: &Spec, attempt: u64) -> Result<WebviewWin
     (spec.configure)(builder).build().map_err(|e| e.to_string())
 }
 
+/// Keeps `window` from being made smaller than `smallest`. Set once it is open,
+/// as a builder's minimum holds against `prevent_overflow` too and would push
+/// the window under the taskbar of a small screen (#412). Called on the event
+/// loop: anywhere else its size is known only after the native creation.
+fn limit(window: &WebviewWindow, smallest: (f64, f64)) -> tauri::Result<()> {
+    let opened = window.inner_size()?.to_logical::<f64>(window.scale_factor()?);
+    let (width, height) = opening::smallest_size(smallest, (opened.width, opened.height));
+    window.set_min_size(Some(tauri::LogicalSize::new(width, height)))
+}
+
 /// Watches native creation and then the page's first draw from a worker thread.
 fn watch_opening(app: &AppHandle, label: String, flyout: Option<u64>, attempt: u64) {
     let (watched, name) = (app.clone(), label.clone());
@@ -298,6 +316,7 @@ fn flyout_spec(app: &AppHandle, flyout: u64) -> Spec {
         page: "flyout",
         query: String::new(),
         title: shared(app).strings.get("window.flyout").to_string(),
+        smallest: None,
         configure: |b| {
             b.inner_size(FLYOUT_WIDTH, FLYOUT_HEIGHT)
                 .decorations(false)
@@ -487,9 +506,8 @@ pub fn open_settings(app: &AppHandle, section: &str) {
         page: "settings",
         query: format!("&section={section}"),
         title: shared(app).strings.get("window.settings").to_string(),
-        // The minimum holds against `prevent_overflow` too, so it fits small
-        // screens; narrower, the page's controls overlap (#412).
-        configure: |b| b.inner_size(960.0, 680.0).min_inner_size(640.0, 300.0).center().prevent_overflow(),
+        smallest: Some((760.0, 520.0)),
+        configure: |b| b.inner_size(960.0, 680.0).center().prevent_overflow(),
     };
     // Asked by the windows a user opens only: the flyout, built hidden at the
     // start, must not make the bridge look at every database then (#365).
@@ -595,6 +613,7 @@ pub fn open_first_run(app: &AppHandle) {
         page: "first-run",
         query: String::new(),
         title: shared(app).strings.get("window.firstRun").to_string(),
+        smallest: None,
         configure: |b| {
             b.inner_size(760.0, 720.0)
                 .resizable(false)

@@ -81,3 +81,12 @@ button.link:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
 #install-progress { margin: 6px 2px 12px; }
 #engine-checking:not([hidden]) { display: flex; align-items: center; gap: 6px; margin: 6px 2px 12px; }
 .btn.quiet { background: none; border-color: transparent; color: var(--accent-text); }
+
+/* Narrower than the settings' smallest size: only where the screen has no more
+   room (#412). */
+@media (max-width: 759px) {
+  .side { width: 196px; }
+  #autostart-state { max-width: 38%; }
+  .port-form { flex-wrap: wrap; }
+  .port-form .field { flex: none; }
+}
