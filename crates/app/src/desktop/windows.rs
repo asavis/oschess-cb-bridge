@@ -487,7 +487,7 @@ pub fn open_settings(app: &AppHandle, section: &str) {
         page: "settings",
         query: format!("&section={section}"),
         title: shared(app).strings.get("window.settings").to_string(),
-        configure: |b| b.inner_size(960.0, 680.0).min_inner_size(760.0, 520.0).center(),
+        configure: |b| b.inner_size(960.0, 680.0).min_inner_size(760.0, 520.0).center().prevent_overflow(),
     };
     // Asked by the windows a user opens only: the flyout, built hidden at the
     // start, must not make the bridge look at every database then (#365).
@@ -583,7 +583,9 @@ fn build_when_gone(app: &AppHandle, spec: Spec) {
     }
 }
 
-/// Opens the first-run wizard (#201): its steps, then the pairing screen.
+/// Opens the first-run wizard (#201): its steps, then the pairing screen. On a
+/// screen with less room it is lower, and the step scrolls: its size cannot be
+/// changed, and the buttons at its bottom would be under the taskbar.
 pub fn open_first_run(app: &AppHandle) {
     let spec = Spec {
         label: FIRST_RUN.to_string(),
@@ -591,7 +593,14 @@ pub fn open_first_run(app: &AppHandle) {
         page: "first-run",
         query: String::new(),
         title: shared(app).strings.get("window.firstRun").to_string(),
-        configure: |b| b.inner_size(760.0, 720.0).resizable(false).maximizable(false).minimizable(false).center(),
+        configure: |b| {
+            b.inner_size(760.0, 720.0)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .center()
+                .prevent_overflow()
+        },
     };
     shared(app).ask(Asked::Window);
     spawn_window(app, spec);
