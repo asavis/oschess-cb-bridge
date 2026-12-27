@@ -79,3 +79,11 @@ details .code-line { margin-left: 22px; }
   /* «Skip» on a line of its own. */
   .foot .grow { flex-basis: 100%; }
 }
+/* Too low for the header, the step and the buttons at once: the page scrolls
+   as a whole, and the buttons stay at the window's bottom. */
+@media (max-height: 479px) {
+  html { scroll-padding-bottom: 130px; } /* a focused control comes above the buttons */
+  body { height: auto; min-height: 100vh; overflow: visible; }
+  .body { flex: 1 0 auto; overflow: visible; }
+  .foot { position: sticky; bottom: 0; }
+}
