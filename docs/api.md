@@ -1431,8 +1431,10 @@ body: one JSON object per line, until the search ends.
   not be started or is not a UCI engine.
 
 `EventSource` cannot send the `Authorization` header, so a client reads the
-body from `fetch` as a stream. The engine runs at below-normal priority, starts
-with the first request and ends after ten minutes without one.
+body from `fetch` as a stream. The engine runs at below-normal priority and
+starts with the first request. After a minute without one it gives its hash
+table back, most of the memory it holds; the next analysis takes a new, empty
+one, which costs a tenth of a second. After ten minutes without one it ends.
 
 ### `GET /v1/engine/warm`
 
@@ -1455,13 +1457,14 @@ engine is ready:
 {"engine":"ready"}
 ```
 
-An analysis with the same `threads` and `hash` then sends neither and only
-searches. While an analysis runs, the engine is left to it and the answer is
-`{"engine":"busy"}`. A warm-up counts as use: the ten minutes start again from
-it. Bad `threads` or `hash` are `400 bad_request`, as for `analyze`; without
-an engine the answer is `409 no_engine`, and an engine that cannot be started
-or is not ready is `502 engine_failed`. A client ignores the answer: an older
-bridge without this route answers `404`.
+An analysis with the same `threads` and `hash` within a minute then sends
+neither and only searches; a later one takes its hash table again. While an
+analysis runs, the engine is left to it and the answer is
+`{"engine":"busy"}`. A warm-up counts as use: the minute and the ten minutes
+start again from it. Bad `threads` or `hash` are `400 bad_request`, as for
+`analyze`; without an engine the answer is `409 no_engine`, and an engine that
+cannot be started or is not ready is `502 engine_failed`. A client ignores the
+answer: an older bridge without this route answers `404`.
 
 ## Pairing
 

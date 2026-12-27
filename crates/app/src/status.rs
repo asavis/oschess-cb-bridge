@@ -302,6 +302,26 @@ pub enum Asked {
     Window,
 }
 
+/// Which moves of the pointer over the tray mark ask for a look: one a second
+/// at most, as the pointer moves many times in one. [`Pace`] decides whether a
+/// look is taken.
+#[derive(Debug, Default)]
+pub struct Hovers(Option<Instant>);
+
+impl Hovers {
+    pub const fn new() -> Hovers {
+        Hovers(None)
+    }
+
+    pub fn due(&mut self, now: Instant) -> bool {
+        let due = self.0.is_none_or(|last| now.saturating_duration_since(last) >= TICK);
+        if due {
+            self.0 = Some(now);
+        }
+        due
+    }
+}
+
 /// When the status thread takes the bridge's snapshot (#365): when a window
 /// is being opened; after a hover on the mark; at once when the bridge's
 /// [`Pulse`] says something the user would see changed (a build starts or
@@ -457,6 +477,16 @@ mod tests {
         assert!(pace.due(at(0), false, Asked::Hover, quiet));
         assert!(!pace.due(at(9), false, Asked::Hover, quiet));
         assert!(pace.due(at(10), false, Asked::Hover, quiet));
+    }
+
+    /// The pointer moves over the mark many times a second, and asks once.
+    #[test]
+    fn moves_over_the_mark_ask_once_a_second() {
+        let start = Instant::now();
+        let mut hovers = Hovers::new();
+        let asked: Vec<u64> =
+            (0..=2500).step_by(50).filter(|&ms| hovers.due(start + Duration::from_millis(ms))).collect();
+        assert_eq!(asked, [0, 1000, 2000]);
     }
 
     /// What the user would see at once takes one at once; running work every

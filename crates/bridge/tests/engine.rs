@@ -403,10 +403,33 @@ fn a_silent_engine_fails_its_handshake_at_its_deadline() {
 #[test]
 fn an_idle_engine_ends_its_process() {
     let (port, bridge) = start(Engine::with_idle(fake(), Duration::from_millis(300)));
-    let mut a = Analysis::open(port, "depth=1");
-    assert_eq!(a.rest().last().unwrap(), BEST);
-    assert!(bridge.app.engine.is_running());
+    // It ran, or there were no best move; a loaded machine may see it end at once.
+    assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
     until("the idle engine still runs", WAIT_LIMIT, || !bridge.app.engine.is_running());
+    // Nothing looks after an engine that does not run; the next one is again.
+    assert_eq!(bridge.app.engine.held(), (None, false));
+    assert_eq!(Analysis::open(port, "depth=1").rest().last().unwrap(), BEST);
+    until("the next idle engine still runs", WAIT_LIMIT, || !bridge.app.engine.is_running());
+    assert_eq!(bridge.app.engine.held(), (None, false));
+}
+
+/// An engine nobody uses gives its hash table back and runs on (#410); the next
+/// analysis has the wanted one again, and one that finds it held sets nothing.
+#[test]
+fn an_engine_nobody_uses_gives_its_hash_table_back() {
+    let config = EngineConfig { hash_mb: 64, ..fake() };
+    let (port, bridge) = start(Engine::with_rest(config, Duration::from_millis(300)));
+    assert_eq!(bridge.app.engine.held(), (None, false), "nothing runs before the first analysis");
+    // The handshake sets Threads and Hash: two.
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 2));
+    until("the table is held", WAIT_LIMIT, || bridge.app.engine.held() == (Some(16), true));
+    // Given back and set again: four. The threads stay as they were.
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 4));
+    // A warm-up is a use too: it sets the table and lets it go like an analysis.
+    until("the table is held after the second analysis", WAIT_LIMIT, || bridge.app.engine.held().0 == Some(16));
+    assert_eq!(warm(port, "").0, 200);
+    until("the table is held after the warm-up", WAIT_LIMIT, || bridge.app.engine.held().0 == Some(16));
+    assert_eq!(settings_of(&Analysis::open(port, "depth=1").rest()), (1, 64, 8));
 }
 
 #[test]
@@ -747,8 +770,7 @@ fn a_broken_file_keeps_the_databases_and_the_engine() {
     let file = |engine: &std::path::Path, database: &str| {
         format!("{}databases = ['{}']\n", engine_line(engine), dir.join(database).display())
     };
-    // Each text replaces the file whole: the engine's first read runs in the
-    // background, and must not find a file cut short while it is written.
+    // Each text replaces the file whole, as a person's editor may.
     replace(&toml, &file(&first, "Old.2cbh"));
     let watched = Arc::new(Watched::new(toml.clone()));
     let catalog = Catalog::with_sources(
@@ -771,10 +793,7 @@ fn a_broken_file_keeps_the_databases_and_the_engine() {
 }
 
 /// A read that fails is tried again even when the file did not change, and a
-/// pipe in the file's place is never read, so nothing waits on it. The
-/// watcher's own thread looks whenever a loaded machine lets it: each change
-/// replaces the file whole, so that whenever it looks, it finds one of the
-/// files the test asserts on.
+/// pipe in the file's place is never read, so nothing waits on it.
 #[cfg(unix)]
 #[test]
 fn a_failed_read_is_tried_again_and_a_pipe_is_never_read() {
@@ -854,12 +873,12 @@ fn a_warm_up_starts_the_engine_set_as_the_next_analysis_asks() {
 #[test]
 fn a_warm_up_leaves_a_running_analysis_alone() {
     let (port, _bridge) = start(Engine::new(fake()));
-    let mut a = Analysis::open(port, "movetime=800&stream=tab1");
+    // Without a limit: one ends before the warm-up on a loaded machine.
+    let mut a = Analysis::open(port, "stream=tab1");
     assert!(a.line().is_some(), "the analysis runs");
     assert_eq!(warm(port, "hash=64"), (200, r#"{"engine":"busy"}"#.to_string()));
-    let rest = a.rest();
-    assert_eq!(rest.last().unwrap(), BEST, "the analysis went on to its best move");
-    assert_eq!(settings_of(&rest).1, 16, "and kept its hash");
+    let after: Vec<String> = (0..10).map(|_| a.line().expect("the analysis goes on")).collect();
+    assert_eq!(settings_of(&after), (1, 16, 2), "and keeps its hash");
 }
 
 #[test]

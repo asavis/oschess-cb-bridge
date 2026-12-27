@@ -1,16 +1,21 @@
 //! The tray mark: the oschess logo whose own colour is the bridge's state,
 //! a tooltip that names the state, and the menu of a right click.
 
+use std::sync::Mutex;
+use std::time::Instant;
+
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Rect, Wry};
+use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
 
 use super::autostart::{self, State};
 use super::{commands, reporting, shared, updater, windows};
 use crate::busy::BUSY;
 use crate::i18n::Strings;
-use crate::status::{Asked, Theme, View, icon_file, icon_size};
+use crate::status::{Asked, Hovers, Theme, View, icon_file, icon_size};
+use bridge::sync::lock;
 
 const TRAY: &str = "main";
 const AUTOSTART: &str = "autostart";
@@ -90,7 +95,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                     button: MouseButton::Left, button_state: MouseButtonState::Up, rect, ..
                 } => windows::toggle_flyout(tray.app_handle(), rect),
                 // The tooltip is about to show: it should say what is true now.
-                TrayIconEvent::Enter { .. } => super::shared(tray.app_handle()).ask(Asked::Hover),
+                // The library misses most leaves of the pointer, so another
+                // enter seldom comes, and a move counts as one.
+                TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. } => {
+                    end_leave_timer(tray);
+                    if lock(&HOVERS).due(Instant::now()) {
+                        super::shared(tray.app_handle()).ask(Asked::Hover);
+                    }
+                }
                 _ => {}
             }
         });
@@ -100,6 +112,25 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     builder.build(app)?;
     app.manage(MenuLabels { open, settings, code, report, update, quit });
     Ok(())
+}
+
+static HOVERS: Mutex<Hovers> = Mutex::new(Hovers::new());
+
+/// Ends the timer by which tray-icon 0.24 looks for the pointer's leave (#410).
+/// It starts at a move over the mark and ends only when its next tick, 15 ms
+/// later, finds the pointer gone; else it wakes the event loop 64 times a
+/// second for as long as the app runs. Nothing here needs the leave. Fixed in
+/// tray-icon 0.27, which comes with tauri 2.13: this goes when tauri is raised.
+fn end_leave_timer(tray: &TrayIcon) {
+    /// `WM_USER_LEAVE_TIMER_ID` of tray-icon.
+    const LEAVE_TIMER: usize = 6007;
+    // SAFETY: the window is the tray icon's own and lives as long as it, and
+    // the closure runs on the main thread, which owns the window. There may be
+    // no such timer, which fails and changes nothing.
+    let ended = tray.with_inner_tray_icon(|icon| unsafe { KillTimer(icon.window_handle(), LEAVE_TIMER) });
+    if let Err(e) = ended {
+        bridge::log!("the tray mark's timer was not ended: {e}");
+    }
 }
 
 /// Where Windows shows the tray mark, or the arrow it hides behind; `None`
