@@ -788,12 +788,17 @@ impl Gate {
     fn open(&self) {
         std::fs::remove_file(self.0.with_extension("hold")).unwrap();
     }
+
+    /// How many `isready` the engine was sent, one at the end of each set-up.
+    fn readies(&self) -> u32 {
+        std::fs::read_to_string(self.0.with_extension("readies")).unwrap().parse().unwrap()
+    }
 }
 
 /// An engine replaced while it starts is not used, neither by the analysis
 /// nor by the warm-up that started it, though nothing looked at the file
 /// meanwhile (#410). Nor is one replaced while it takes its hash table again,
-/// which it answers with its next `isready`.
+/// which it answers with its next `isready`. Either is sent nothing more.
 #[test]
 fn an_engine_replaced_while_it_gets_ready_is_not_used() {
     let dir = std::env::temp_dir().join(format!("bridge-replaced-{}", std::process::id()));
@@ -814,6 +819,7 @@ fn an_engine_replaced_while_it_gets_ready_is_not_used() {
             replace(&toml, &engine_line(&chosen));
             gate.open();
             assert_eq!(analysis.join().unwrap(), Vec::<String>::new(), "the replaced engine searched ({isready})");
+            assert_eq!(gate.readies(), isready, "the replaced engine was set up for the analysis");
         });
 
         let program = fake_copy(&dir, &format!("gated-warm-{isready}"));
@@ -825,6 +831,7 @@ fn an_engine_replaced_while_it_gets_ready_is_not_used() {
             replace(&toml, &engine_line(&chosen));
             gate.open();
             assert_eq!(warmed.join().unwrap(), (200, r#"{"engine":"ready"}"#.to_string()));
+            assert_eq!(gate.readies(), isready, "the replaced engine was set up for the warm-up");
         });
         assert_eq!(bridge.app.engine.held(), (Some(64), true), "the chosen engine is not the one warmed ({isready})");
     }

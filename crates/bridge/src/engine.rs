@@ -502,8 +502,8 @@ impl Engine {
                 std::thread::sleep(every);
                 let (Some(shared), Some(inner)) = (shared.upgrade(), inner.upgrade()) else { return };
                 let (rest, idle) = (shared.rest, shared.idle);
-                Engine { shared }.current();
-                if !inner.let_go(rest, idle) {
+                // A replaced engine ends once its last user lets it go.
+                if !(Engine { shared }).is_current(&inner) || !inner.let_go(rest, idle) {
                     return;
                 }
             }
@@ -628,7 +628,13 @@ impl Engine {
                 return;
             }
         };
+        // Another engine may be chosen, or a newer analysis asked for, while
+        // this one starts, and while it is set up: then it gets nothing more.
         let wanted = || self.is_current(&inner) && inner.turn.load(Ordering::SeqCst) == ticket;
+        if !wanted() {
+            inner.superseded(stream, sink);
+            return;
+        }
         let outcome = inner.run(process, search, ticket, &wanted, stream, sink);
         process.used = Instant::now();
         if outcome == Outcome::Lost {
@@ -659,19 +665,21 @@ impl Engine {
                 }
             };
             let _warming = Warming::of(&inner);
-            let ready = self.process(&inner, &mut slot).map(|p| warms(p, &inner.config, search));
-            let warmed = match ready {
-                Ok(true) => Warmed::Ready,
-                Ok(false) => {
-                    *slot = None;
-                    Warmed::Failed("the engine did not say it is ready".into())
-                }
-                Err(e) => Warmed::Failed(e),
+            // Another engine may be chosen while this one starts, and while it
+            // is set up: then that one is warmed.
+            let ready = match self.process(&inner, &mut slot) {
+                _ if !self.is_current(&inner) => continue,
+                Ok(p) => warms(p, &inner.config, search),
+                Err(e) => return Warmed::Failed(e),
             };
-            // Another engine may have been chosen meanwhile: that one is warmed.
-            if self.is_current(&inner) {
-                return warmed;
+            if !self.is_current(&inner) {
+                continue;
             }
+            if ready {
+                return Warmed::Ready;
+            }
+            *slot = None;
+            return Warmed::Failed("the engine did not say it is ready".into());
         }
     }
 
@@ -766,7 +774,7 @@ impl Inner {
         slot.is_some()
     }
 
-    /// Runs `search` in `p` when it is still `wanted` once `p` is ready.
+    /// Runs `search` in `p`, when it is still `wanted` once `p` is set up.
     fn run(
         &self,
         p: &mut Process,
@@ -787,8 +795,6 @@ impl Inner {
         if !p.sync(threads, hash_mb, Some(search)).unwrap_or(false) {
             return exited(p, sink, "before an analysis, not ready");
         }
-        // Another engine may have been chosen, or a newer analysis asked for,
-        // while this one started or took its hash table again.
         if !wanted() {
             self.superseded(stream, sink);
             return Outcome::Kept;

@@ -17,7 +17,8 @@
 //! for 3 s, and exits with 44. Started under a name containing `gated`, it
 //! holds back its answer to the `isready` whose number stands in the file of
 //! its name with the extension `hold`, until that file is gone, and writes one
-//! with the extension `asked` once it waits.
+//! with the extension `asked` once it waits. The one with the extension
+//! `readies` says how many `isready` it was sent, which ends every set-up.
 //!
 //! Its `nps` tells what it was set to (#58): `Threads` × 10⁹ + `Hash` × 10³ +
 //! how many `Threads` and `Hash` options it has been sent. Its `seldepth` is
@@ -85,6 +86,7 @@ fn main() {
                         readies += 1;
                         if std::env::args().next().is_some_and(|name| name.contains("gated")) {
                             let me = std::env::current_exe().unwrap();
+                            std::fs::write(me.with_extension("readies"), readies.to_string()).unwrap();
                             let hold = me.with_extension("hold");
                             if std::fs::read_to_string(&hold).is_ok_and(|number| number == readies.to_string()) {
                                 std::fs::write(me.with_extension("asked"), b"").unwrap();
