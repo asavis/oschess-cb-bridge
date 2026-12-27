@@ -14,7 +14,10 @@
 //! and waits until its input ends. Started under a name containing `unready`,
 //! it exits with 46 when it is asked whether it is ready; under one containing
 //! `forking`, it then first starts a copy of itself that holds its output open
-//! for 3 s, and exits with 44.
+//! for 3 s, and exits with 44. Started under a name containing `gated`, it
+//! holds back its answer to the `isready` whose number stands in the file of
+//! its name with the extension `hold`, until that file is gone, and writes one
+//! with the extension `asked` once it waits.
 //!
 //! Its `nps` tells what it was set to (#58): `Threads` × 10⁹ + `Hash` × 10³ +
 //! how many `Threads` and `Hash` options it has been sent. Its `seldepth` is
@@ -49,7 +52,7 @@ fn main() {
     let mut say = |text: &str| writeln!(out, "{text}").and_then(|()| out.flush()).is_ok();
     let (mut multipv, mut position) = (1u32, String::new());
     let (mut threads, mut hash, mut resources_set) = (1u64, 16u64, 0u64);
-    let mut newgames = 0u32;
+    let (mut newgames, mut readies) = (0u32, 0u32);
     let mut search: Option<Search> = None;
     loop {
         let wait = if search.is_some() { Duration::from_millis(20) } else { Duration::from_secs(3600) };
@@ -78,6 +81,17 @@ fn main() {
                         }
                         if std::env::args().next().is_some_and(|name| name.contains("unready")) {
                             std::process::exit(46);
+                        }
+                        readies += 1;
+                        if std::env::args().next().is_some_and(|name| name.contains("gated")) {
+                            let me = std::env::current_exe().unwrap();
+                            let hold = me.with_extension("hold");
+                            if std::fs::read_to_string(&hold).is_ok_and(|number| number == readies.to_string()) {
+                                std::fs::write(me.with_extension("asked"), b"").unwrap();
+                                while hold.exists() {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
                         }
                         say("readyok");
                     }

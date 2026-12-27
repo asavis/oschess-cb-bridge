@@ -22,7 +22,7 @@ pub use uci::HANDSHAKE;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use chesscore::{Board, Move, Piece, Square};
@@ -610,6 +610,12 @@ impl Engine {
                 return;
             }
         };
+        // Another engine may have been chosen, or a newer analysis asked for,
+        // while this one started.
+        if !self.is_current(&inner) || inner.turn.load(Ordering::SeqCst) != ticket {
+            inner.superseded(stream, sink);
+            return;
+        }
         let outcome = inner.run(process, search, ticket, stream, sink);
         process.used = Instant::now();
         if outcome == Outcome::Lost {
@@ -622,22 +628,39 @@ impl Engine {
     /// the same only searches (#110). An analysis running now has the engine:
     /// nothing is sent to it. A warm-up counts as use for the idle timer.
     pub fn warm(&self, search: &Search) -> Warmed {
-        let Some(inner) = self.current() else { return Warmed::NoEngine };
-        let Ok(mut slot) = inner.slot.try_lock() else { return Warmed::Busy };
-        let p = match self.process(&inner, &mut slot) {
-            Ok(p) => p,
-            Err(e) => return Warmed::Failed(e),
-        };
-        let threads = search.threads.unwrap_or(inner.config.threads);
-        let hash_mb = search.hash_mb.unwrap_or(inner.config.hash_mb);
-        if !p.sync(threads, hash_mb, None).unwrap_or(false) {
-            let ended = p.ended();
-            crate::fault!("the engine {} did not get ready for a warm-up: {ended}", p.program);
+        loop {
+            let Some(inner) = self.current() else { return Warmed::NoEngine };
+            let mut slot = match inner.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::Poisoned(slot)) => slot.into_inner(),
+                Err(TryLockError::WouldBlock) if self.shared.analyses.load(Ordering::SeqCst) > 0 => {
+                    return Warmed::Busy;
+                }
+                // Another warm-up has it, or it gives its hash table back.
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            };
+            let started = self.process(&inner, &mut slot);
+            // Another engine may have been chosen while this one started.
+            if !self.is_current(&inner) {
+                continue;
+            }
+            let p = match started {
+                Ok(p) => p,
+                Err(e) => return Warmed::Failed(e),
+            };
+            if warms(p, &inner.config, search) {
+                return Warmed::Ready;
+            }
             *slot = None;
             return Warmed::Failed("the engine did not say it is ready".into());
         }
-        p.used = Instant::now();
-        Warmed::Ready
+    }
+
+    fn is_current(&self, inner: &Arc<Inner>) -> bool {
+        self.current().is_some_and(|now| Arc::ptr_eq(&now, inner))
     }
 }
 
@@ -709,18 +732,14 @@ impl Inner {
     }
 
     /// Lets go of what a process nobody uses holds: its hash table after
-    /// `rest`, and the process after `idle`. Whether one still runs, to be
-    /// looked after further.
+    /// `rest`, and the process after `idle` or once it has ended on its own.
+    /// Whether one still runs, to be looked after further.
     fn let_go(&self, rest: Duration, idle: Duration) -> bool {
         // An analysis has the process.
         let Ok(mut slot) = self.slot.try_lock() else { return true };
         if let Some(p) = slot.as_mut() {
             let unused = p.used.elapsed();
-            if unused >= idle {
-                // An engine that ended on its own is reported before it is let go.
-                ended_while_idle(p);
-                *slot = None;
-            } else if unused >= rest && !rests(p) {
+            if ended_while_idle(p) || unused >= idle || (unused >= rest && !rests(p)) {
                 *slot = None;
             }
         }
@@ -778,6 +797,20 @@ impl Inner {
     }
 }
 
+/// Sets `p` as `search` asks, for a warm-up (#110), which counts as a use;
+/// whether it is ready. One that is not is reported with how it ended.
+fn warms(p: &mut Process, config: &EngineConfig, search: &Search) -> bool {
+    let threads = search.threads.unwrap_or(config.threads);
+    let hash_mb = search.hash_mb.unwrap_or(config.hash_mb);
+    if !p.sync(threads, hash_mb, None).unwrap_or(false) {
+        let ended = p.ended();
+        crate::fault!("the engine {} did not get ready for a warm-up: {ended}", p.program);
+        return false;
+    }
+    p.used = Instant::now();
+    true
+}
+
 /// Whether `p`'s process ended on its own while it waited for an analysis,
 /// which is reported with how it ended (#342).
 fn ended_while_idle(p: &mut Process) -> bool {
@@ -789,12 +822,9 @@ fn ended_while_idle(p: &mut Process) -> bool {
     true
 }
 
-/// Has `p`, which nobody uses, give its hash table back; whether it still
-/// runs and answers. One that does not is reported with how it ended.
+/// Has `p`, which nobody uses, give its hash table back; whether it answers.
+/// One that does not is reported with how it ended.
 fn rests(p: &mut Process) -> bool {
-    if ended_while_idle(p) {
-        return false;
-    }
     let rested = p.rest().unwrap_or(false);
     if !rested {
         let ended = p.ended();
