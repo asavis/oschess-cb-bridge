@@ -98,13 +98,13 @@ it.
 ## Command line
 
 `cbtool` reads databases without the app, on Linux too. `cargo build --release`
-puts it in `target/release`.
+puts it in `target/release`, on Windows as `cbtool.exe`.
 
 ```
-cbtool info   "path/to/Database.2cbh"                       # counts
-cbtool verify "path/to/Database.2cbh"                       # check every game
-cbtool pgn    "path/to/Database.2cbh" --out games.pgn       # export; --lang de,en picks the comments' language
-cbtool bridge --database "path/to/Database.2cbh" --show-token   # the bridge in a console
+target/release/cbtool info   "path/to/Database.2cbh"                   # counts
+target/release/cbtool verify "path/to/Database.2cbh"                   # check every game
+target/release/cbtool pgn    "path/to/Database.2cbh" --out games.pgn   # export
+target/release/cbtool bridge --database "path/to/Database.2cbh" --show-token   # the bridge in a console
 ```
 
 Each takes a classic `.cbh` database too, and all but `pgn` a `.pgn` file.
@@ -144,9 +144,11 @@ owner's order.
 ### Privacy
 
 The bridge collects no information about you or your databases, and about your
-computer only what a failure report below names. It serves your databases only
-to the oschess page in a browser on the same computer, over the loopback address
-`127.0.0.1`, and only to a browser that holds the pairing code.
+computer only what a failure report below names. It opens ChessBase databases
+read-only and changes a PGN file only when you save a game into it in oschess.
+It serves your databases only to the oschess page in a browser on the same
+computer, over the loopback address `127.0.0.1`, and only to a browser that
+holds the pairing code.
 
 It goes online for these things alone. As with any connection, the server sees
 your internet address.
@@ -163,19 +165,22 @@ your internet address.
   your databases.
 - **WebView2**: the installer from this repository downloads Microsoft's runtime
   from Microsoft when Windows lacks it.
-- **Failure reports** to oschess's error tracker, `glitchtip.oschess.org`, when
-  something of the bridge's own fails, such as a window that does not open, a
-  bridge that stops responding, an engine that stops in the middle of an
-  analysis or a file it cannot write, and when you choose «Report a problem». «Send failure reports» in the settings
-  turns off all but the ones you send yourself.
+- **Failure reports** to oschess's error tracker, `glitchtip.oschess.org`. They
+  are on unless you turn off «Send failure reports» in the settings, and then
+  only those you send yourself with «Report a problem» go.
+  - The bridge sends one when something of its own fails that should not: a
+    window that does not open, a bridge that stops responding, an error in its
+    code, an engine that does not start or stops in the middle of an analysis, a
+    file of its own it cannot write. A failure that ordinary conditions explain,
+    such as no network, is not reported.
   - A report holds what failed and where, how far and how fast a window that
     failed had opened, the versions of the bridge, Windows and WebView2, the
     app's language, how long the bridge had run, and the last 100 lines of its
-    log.
-  - It holds no account, and its log lines name no database, game, query or file
-    of yours. Before a report leaves, the bridge also takes out anything shaped
-    like a path, the names of your databases, your pairing code, and your user
-    and computer names.
+    log, which name no database, game, query or file of yours.
+  - It has no account, no user or computer name, and nothing it could tell you
+    apart by. Before it leaves, the bridge also takes out anything shaped like a
+    path, the names of your databases and your pairing code. The message about a
+    window that did not open shows the report's code, to quote to oschess.
   - It waits in the `reports` folder of the data folder until it goes, at most
     20 of them. The same failure goes at most once a day.
 
