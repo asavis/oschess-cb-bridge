@@ -222,8 +222,19 @@ fn damaged_files_are_refused() {
     let known = original(".cbh");
     let mut later = known.clone();
     later[5] = 6;
-    std::fs::write(path(".cbh"), later).unwrap();
+    std::fs::write(path(".cbh"), &later).unwrap();
     with(".cbp", cbp.clone(), &newer);
+    // A file cut short or blank is damage in a later version too, and so is a
+    // record length too short for the header.
+    let damaged = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Format(_))));
+    with(".cbp", Vec::new(), &damaged);
+    with(".cbp", cbp[..27].to_vec(), &damaged);
+    with(".cbp", vec![0; cbp.len()], &damaged);
+    for size in [0, 1, 2, 23] {
+        let mut short = later[..46].to_vec();
+        short[4] = size;
+        with(".cbh", short, &damaged);
+    }
     std::fs::write(path(".cbh"), known).unwrap();
     // An error names an entity file by its extension: its name is the user's.
     with(".cbp", cbp, &|r| assert_eq!(r.err().unwrap().to_string(), "format error: .cbp: bad magic"));

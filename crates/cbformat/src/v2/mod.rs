@@ -88,7 +88,8 @@ impl Database {
         let format_version = stated(&header).version;
         let moves = DbFile::open(with(".2cbg"))?;
         let annotations = DbFile::open_optional(with(".2cba"))?;
-        let entities = Entities::new(DbFile::open(with(".2lid"))?).map_err(|e| KNOWN.explain(format_version, e))?;
+        let odd = |header: &[u8], what| KNOWN.odd(format_version, header, what);
+        let entities = Entities::new(DbFile::open(with(".2lid"))?, &odd)?;
         Ok(Database { stem, headers, moves, annotations, entities, format_version })
     }
 

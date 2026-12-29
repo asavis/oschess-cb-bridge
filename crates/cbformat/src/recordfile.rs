@@ -30,27 +30,33 @@ impl Known {
     /// Why a file `name` is refused that states a record length not known. A
     /// later version, or records longer than any known, say that ChessBase
     /// changed the format, as version 6 did (`docs/format-notes.md`), but only
-    /// in a file that is `whole`, made up of the records it states: damage can
-    /// leave any number there.
+    /// in a file that is `whole`, made up of the records it states, and of
+    /// none shorter than the shortest known, as the format has only grown:
+    /// damage can leave any number there.
     fn refuse(&self, name: &str, stated: Stated, whole: bool) -> Error {
         let Stated { size, version } = stated;
         let sizes = self.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(" or ");
         let what = format!("{name} record size {size} in format version {version}, expected {sizes}");
-        let later = version > self.latest || self.sizes.iter().all(|&known| size > known);
-        if whole && later { Error::Newer(what) } else { Error::Format(what) }
+        let longer = self.sizes.iter().all(|&known| size > known);
+        let later = version > self.latest && self.sizes.iter().any(|&known| size > known);
+        if whole && (longer || later) { Error::Newer(what) } else { Error::Format(what) }
     }
 
-    /// `e`, met in another file of a database whose header file is read: what
-    /// a later version changed there is not damage either.
-    pub(crate) fn explain(&self, version: u8, e: Error) -> Error {
-        match e {
-            Error::Format(what) if version > self.latest => {
-                Error::Newer(format!("{what}, in format version {version}"))
-            }
-            e => e,
+    /// Why another file of a database of format `version` is refused whose
+    /// `header`, all of it there, is not laid out as the reader knows: a later
+    /// version may have changed it. A blank one is damage in any version, and
+    /// so is a file cut short, which its reader refuses without asking here.
+    pub(crate) fn odd(&self, version: u8, header: &[u8], what: String) -> Error {
+        if version > self.latest && header.iter().any(|&b| b != 0) {
+            Error::Newer(format!("{what}, in format version {version}"))
+        } else {
+            Error::Format(what)
         }
     }
 }
+
+/// [`Known::odd`] for the version of the database being opened.
+pub(crate) type Odd<'a> = &'a dyn Fn(&[u8], String) -> Error;
 
 /// A file of records numbered from 1, after a header of its own, of which the
 /// first `N` bytes are read. A record may be longer in the file (`stride`):

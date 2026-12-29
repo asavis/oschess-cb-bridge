@@ -333,25 +333,47 @@ fn a_later_format_is_told_apart_from_damage() {
         std::fs::write(&path, &whole[..cut]).unwrap();
         damaged(&later);
     }
-    let mut zero = whole.clone();
-    zero[0x0a..0x0c].fill(0);
-    std::fs::write(&path, zero).unwrap();
-    damaged(&later);
+    // 1, 104 and 208 divide a file of one 208-byte record; the two short ones
+    // would not hold the header itself.
+    let empty = builder(0, 0).format(7, &[0; 16]).write("later-one-record");
+    let one = std::fs::read(empty.dir().join("db.2cbh")).unwrap();
+    for (bytes, size) in [(&whole, 0u16), (&one, 1), (&one, 104)] {
+        let mut short = bytes.clone();
+        short[0x0a..0x0c].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, short).unwrap();
+        damaged(&later);
+    }
     // A file that is not there is neither.
     std::fs::write(&path, &whole).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(error(&later), Error::Io(..)));
 
-    // A later version whose records have a known length is read; what the
-    // reader does not know in another of its files is the version's too.
-    for (version, more) in [(7, 16), (7, 0)] {
-        let f = builder(20, 0).format(version, &vec![0; more]).write(&format!("later-known-{more}"));
+    // A later version whose records have a known length is read. A `.2lid`
+    // header laid out in another way is the version's too, but not one cut
+    // short, blank or missing.
+    for (version, more) in [(7, 16), (7, 0), (6, 16)] {
+        let f = builder(20, 0).format(version, &vec![0; more]).write(&format!("version-{version}-{more}"));
         let db = Database::open(f.base()).unwrap();
         assert_eq!((db.record_count(), db.format_version()), (20, version));
-        std::fs::write(f.dir().join("db.2lid"), [0; 64]).unwrap();
-        newer(&f, ".2lid header: 0 entity types, in format version 7");
+        let path = f.dir().join("db.2lid");
+        let lid = std::fs::read(&path).unwrap();
+        let mut types = lid.clone();
+        types[4..8].copy_from_slice(&40i32.to_be_bytes());
+        std::fs::write(&path, &types).unwrap();
+        match version {
+            7 => newer(&f, ".2lid header: 40 entity types, in format version 7"),
+            _ => damaged(&f),
+        }
+        let header = i32::from_be_bytes(*lid.first_chunk().unwrap()) as usize;
+        for cut in [0, 7, 8, header - 1] {
+            for bytes in [&lid, &types] {
+                std::fs::write(&path, &bytes[..cut]).unwrap();
+                damaged(&f);
+            }
+        }
+        std::fs::write(&path, vec![0; lid.len()]).unwrap();
+        damaged(&f);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(error(&f), Error::Io(..)));
     }
-    let f = builder(20, 0).version_6().write("known-entities");
-    std::fs::write(f.dir().join("db.2lid"), [0; 64]).unwrap();
-    damaged(&f);
 }

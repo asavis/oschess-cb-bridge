@@ -5,6 +5,7 @@ use std::ops::Range;
 use crate::bytes::{self, Cursor, Fields};
 use crate::file::DbFile;
 use crate::game::{Date, Player, Tournament};
+use crate::recordfile::Odd;
 use crate::{Error, Result};
 
 /// Largest container size accepted; the real ones are at most 1,120 bytes.
@@ -35,22 +36,27 @@ pub struct Entities {
 }
 
 impl Entities {
-    pub(super) fn new(file: DbFile) -> Result<Self> {
+    /// Opens `.2lid`; `odd` is the error of a header not laid out as known.
+    pub(super) fn new(file: DbFile, odd: Odd) -> Result<Self> {
         let len = file.size()?;
         if len < 8 {
             return Err(Error::Format(".2lid too short".into()));
         }
-        let bad = |what: String| Error::Format(format!(".2lid header: {what}"));
         let mut head = [0u8; 8];
         file.read_into(0, &mut head)?;
         let (header_size, ntypes) = (head.be_i32::<0>(), head.be_i32::<4>());
+        let odd = |what: String| odd(&head, format!(".2lid header: {what}"));
+        // Before anything else in it: a header the file does not hold is cut short.
+        let header_size = match usize::try_from(header_size) {
+            Ok(size) if size as u64 <= len => size,
+            _ => return Err(Error::Format(format!(".2lid header: size {header_size} in a {len}-byte file"))),
+        };
         if !(1..=32).contains(&ntypes) {
-            return Err(bad(format!("{ntypes} entity types")));
+            return Err(odd(format!("{ntypes} entity types")));
         }
         let ntypes = ntypes as usize;
-        let header_size = usize::try_from(header_size).map_err(|_| bad(format!("size {header_size}")))?;
-        if 8 + 20 * ntypes > header_size || header_size as u64 > len || header_size > MAX_ENTITY_HEADER {
-            return Err(bad(format!("size {header_size} for {ntypes} types in a {len}-byte file")));
+        if 8 + 20 * ntypes > header_size || header_size > MAX_ENTITY_HEADER {
+            return Err(odd(format!("size {header_size} for {ntypes} types")));
         }
         let d = file.read(0, header_size)?;
         // After the first 8 bytes, 20 per type: the checks above make room
@@ -62,11 +68,11 @@ impl Entities {
         for (i, t) in entries.iter().take(ntypes).enumerate() {
             let size = t.be_i32::<0>();
             if !(0..=MAX_CONTAINER).contains(&size) {
-                return Err(bad(format!("type {i} container size {size}")));
+                return Err(odd(format!("type {i} container size {size}")));
             }
             let count = t.be_i64::<4>();
             if count < 0 {
-                return Err(bad(format!("type {i} count {count}")));
+                return Err(odd(format!("type {i} count {count}")));
             }
             types.push((size as usize, count, t.be_i64::<12>()));
             container_offset.push(block_size);

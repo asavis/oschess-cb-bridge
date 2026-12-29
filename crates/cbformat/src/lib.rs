@@ -38,8 +38,9 @@ pub use limits::Limits;
 pub enum Error {
     Io(PathBuf, std::io::Error),
     Format(String),
-    /// A database whose files are whole and whose header states a format later
-    /// than the reader knows: nothing is damaged, and a later reader opens it.
+    /// A database the reader does not open and whose header file states a
+    /// format later than it knows. It is what the headers suggest: the files
+    /// are not examined further, and may be damaged or locked as well.
     Newer(String),
     NoSuchGame(u32),
     Move {

@@ -12,6 +12,7 @@ use crate::bytes::Fields;
 use crate::codepage::{CodePage, Evidence};
 use crate::file::DbFile;
 use crate::game::{Date, Player, Tournament};
+use crate::recordfile::Odd;
 use crate::{Error, Result};
 
 /// Bytes of an entity file's header, before 0 or 4 more.
@@ -77,29 +78,30 @@ struct EntityFile {
 }
 
 impl EntityFile {
-    /// Opens `path`, whose records must carry at least `min_data` bytes of data.
-    fn open(path: PathBuf, min_data: usize) -> Result<Self> {
+    /// Opens `path`, whose records must carry at least `min_data` bytes of
+    /// data; `odd` is the error of a header not laid out as known.
+    fn open(path: PathBuf, min_data: usize, odd: Odd) -> Result<Self> {
         // The extension alone: the file's name is the database's, which the
         // bridge's log must not carry.
         let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let bad = |what: String| Error::Format(format!(".{ext}: {what}"));
         let file = DbFile::open(path)?;
         let len = file.size()?;
         if len < HEADER as u64 {
-            return Err(bad(format!("{len}-byte file is shorter than its header")));
+            return Err(Error::Format(format!(".{ext}: {len}-byte file is shorter than its header")));
         }
         let mut h = [0u8; HEADER];
         file.read_into(0, &mut h)?;
+        let odd = |what: String| odd(&h, format!(".{ext}: {what}"));
         if h.le_i32::<0x08>() != MAGIC {
-            return Err(bad("bad magic".into()));
+            return Err(odd("bad magic".into()));
         }
         let data = h.le_i32::<0x0c>();
         if !(min_data as i32..=MAX_DATA).contains(&data) {
-            return Err(bad(format!("record data size {data}")));
+            return Err(odd(format!("record data size {data}")));
         }
         let extra = h.le_i32::<0x18>();
         if extra != 0 && extra != 4 {
-            return Err(bad(format!("{extra} extra header bytes")));
+            return Err(odd(format!("{extra} extra header bytes")));
         }
         let header = (HEADER + extra as usize) as u64;
         let record = (LINKS + data as usize) as u64;
@@ -173,11 +175,12 @@ impl Entities {
     /// words, the first [`SAMPLE`] bytes of each file give the page the
     /// database's names show, for a text whose own words show none (`3.7а`,
     /// `и т.д.`); the computer's page where they show none either.
-    pub(super) fn open(with: impl Fn(&str) -> PathBuf, page: CodePage) -> Result<Self> {
-        let players = EntityFile::open(with(".cbp"), PLAYER_DATA)?;
-        let tournaments = EntityFile::open(with(".cbt"), TOURNAMENT_DATA)?;
-        let annotators = EntityFile::open(with(".cbc"), ANNOTATOR_DATA)?;
-        let sources = EntityFile::open(with(".cbs"), SOURCE_DATA)?;
+    /// `odd` is as for `EntityFile::open`.
+    pub(super) fn open(with: impl Fn(&str) -> PathBuf, page: CodePage, odd: Odd) -> Result<Self> {
+        let players = EntityFile::open(with(".cbp"), PLAYER_DATA, odd)?;
+        let tournaments = EntityFile::open(with(".cbt"), TOURNAMENT_DATA, odd)?;
+        let annotators = EntityFile::open(with(".cbc"), ANNOTATOR_DATA, odd)?;
+        let sources = EntityFile::open(with(".cbs"), SOURCE_DATA, odd)?;
         let mut fallback = page;
         if detects(page) {
             let mut e = Evidence::default();

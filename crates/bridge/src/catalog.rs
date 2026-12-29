@@ -76,9 +76,9 @@ pub enum State {
     Downloading,
     Unsupported,
     Unreadable,
-    /// Unreadable because the database is of a format later than the reader
-    /// knows ([`cbformat::Error::Newer`]), not damaged or locked. The API
-    /// names it as [`State::Unreadable`], with its [`State::cause`] beside.
+    /// Unreadable, and of a format later than the reader knows as far as its
+    /// headers show ([`cbformat::Error::Newer`]). The API names it as
+    /// [`State::Unreadable`], with its [`State::cause`] beside.
     NewerFormat,
 }
 
