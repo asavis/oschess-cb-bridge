@@ -178,12 +178,14 @@ pub struct Builder {
     cbg: Vec<u8>,
     cba: Option<Vec<u8>>,
     lid: Vec<u8>,
-    version_6: bool,
+    /// The format version, and what follows the first 192 bytes of each
+    /// `.2cbh` record in it.
+    format: (u8, Vec<u8>),
 }
 
 impl Default for Builder {
     fn default() -> Self {
-        Builder { records: Vec::new(), cbg: vec![0; 12], cba: None, lid: lid_header(1024, 0), version_6: false }
+        Builder { records: Vec::new(), cbg: vec![0; 12], cba: None, lid: lid_header(1024, 0), format: (5, Vec::new()) }
     }
 }
 
@@ -241,7 +243,13 @@ impl Builder {
     /// Writes the database in format version 6 rather than 5: each `.2cbh`
     /// record, the header's too, is followed by 16 bytes more.
     pub fn version_6(&mut self) -> &mut Self {
-        self.version_6 = true;
+        self.format(6, &[255, 255, 255, 255, 255, 255, 255, 255, 88, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// Writes the database in format `version` with `more` after each `.2cbh`
+    /// record, the header's too: a version yet to come, for one.
+    pub fn format(&mut self, version: u8, more: &[u8]) -> &mut Self {
+        self.format = (version, more.to_vec());
         self
     }
 
@@ -259,10 +267,7 @@ impl Builder {
     pub fn write(&self, name: &str) -> TempDb {
         let dir = std::env::temp_dir().join(format!("cbformat-fixture-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (version, more): (u8, &[u8]) = match self.version_6 {
-            false => (5, &[]),
-            true => (6, &[255, 255, 255, 255, 255, 255, 255, 255, 88, 0, 0, 0, 0, 0, 0, 0]),
-        };
+        let (version, more) = (self.format.0, self.format.1.as_slice());
         let mut cbh = vec![0u8; 192];
         cbh[0x0a..0x0c].copy_from_slice(&(192 + more.len() as u16).to_le_bytes());
         cbh[0x0d] = version;

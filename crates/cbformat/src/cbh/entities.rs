@@ -79,8 +79,10 @@ struct EntityFile {
 impl EntityFile {
     /// Opens `path`, whose records must carry at least `min_data` bytes of data.
     fn open(path: PathBuf, min_data: usize) -> Result<Self> {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let bad = |what: String| Error::Format(format!("{name}: {what}"));
+        // The extension alone: the file's name is the database's, which the
+        // bridge's log must not carry.
+        let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let bad = |what: String| Error::Format(format!(".{ext}: {what}"));
         let file = DbFile::open(path)?;
         let len = file.size()?;
         if len < HEADER as u64 {

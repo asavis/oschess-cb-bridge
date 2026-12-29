@@ -98,6 +98,7 @@
   "db.sub.openingOf": "PGN file: {present} of {total} read",
   "db.sub.unsupported": "the bridge does not read this format yet",
   "db.sub.unreadable": "the files are damaged or in use by another program",
+  "db.sub.newerFormat": "the format is newer than this version of the bridge reads; check for updates",
   "db.percent": "{n}%",
   "size.mb": "{n} MB",
   "size.gb": "{n} GB",

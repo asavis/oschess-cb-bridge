@@ -38,8 +38,14 @@ pub use limits::Limits;
 pub enum Error {
     Io(PathBuf, std::io::Error),
     Format(String),
+    /// A database whose files are whole and whose header states a format later
+    /// than the reader knows: nothing is damaged, and a later reader opens it.
+    Newer(String),
     NoSuchGame(u32),
-    Move { ply: u32, reason: replay::MoveError },
+    Move {
+        ply: u32,
+        reason: replay::MoveError,
+    },
 }
 
 impl fmt::Display for Error {
@@ -47,6 +53,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(path, e) => write!(f, "{}: {e}", path.display()),
             Error::Format(msg) => write!(f, "format error: {msg}"),
+            Error::Newer(msg) => write!(f, "a newer format than this reader knows: {msg}"),
             Error::NoSuchGame(id) => write!(f, "no game with id {id}"),
             Error::Move { ply, reason } => write!(f, "move {ply}: {reason}"),
         }
@@ -74,6 +81,7 @@ mod tests {
         assert_eq!(io.to_string(), "db.2cbh: missing");
         assert!(std::error::Error::source(&io).is_some());
         assert_eq!(Error::Format("x".into()).to_string(), "format error: x");
+        assert_eq!(Error::Newer("x".into()).to_string(), "a newer format than this reader knows: x");
         assert_eq!(Error::NoSuchGame(7).to_string(), "no game with id 7");
         let null = replay::MoveError::NullMove;
         assert_eq!(Error::Move { ply: 3, reason: null }.to_string(), "move 3: null move");

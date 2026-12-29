@@ -15,7 +15,7 @@ use crate::bytes::{self, Fields};
 use crate::codepage::CodePage;
 use crate::file::{self, DbFile};
 use crate::game::{GameAnnotations, Names, Source};
-use crate::recordfile::{RecordFile, Run, over_limit, span};
+use crate::recordfile::{Known, RecordFile, Run, Stated, over_limit, span};
 use crate::{Error, Result};
 
 pub mod annotations;
@@ -55,6 +55,9 @@ pub const READ: [&str; 8] = [".cbh", ".cbg", ".cba", ".cbp", ".cbt", ".cbc", ".c
 /// not overwrite them either.
 pub const BESIDE: [&str; 13] =
     [".ini", ".ico", ".pgi", ".ckn", ".cko", ".ck1", ".ck2", ".ck3", ".cpn", ".cpo", ".cp1", ".cp2", ".cp3"];
+/// What the reader knows of the format's versions: databases of 1 and 5 were
+/// examined (`docs/format-notes.md`), and none is refused for its number.
+const KNOWN: Known = Known { sizes: &[RECORD_SIZE], latest: 5 };
 /// Largest annotation record read. The largest in the databases examined is
 /// about 45 KB; a record's head may claim up to 4 GiB, which would otherwise
 /// be allocated before the record is found to be damaged.
@@ -111,20 +114,20 @@ impl Database {
             debug_assert!(READ.contains(&ext), "the classic reader opens {ext}, which cbh::READ does not list");
             file::with_extension(&stem, ext)
         };
-        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", |header| {
-            let size = usize::from(header.be_u16::<0x03>());
-            if size != RECORD_SIZE {
-                return Err(Error::Format(format!(".cbh record size {size}, expected 46")));
-            }
-            Ok(size)
-        })?;
+        let stated =
+            |header: &[u8; RECORD_SIZE]| Stated { size: header.be_u16::<0x03>().into(), version: header[0x05] };
+        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, stated)?;
+        let format_version = stated(&header).version;
         let moves = DbFile::open(with(".cbg"))?;
         let annotations = DbFile::open_optional(with(".cba"))?;
         let annotations_len = annotations.as_ref().map(DbFile::size).transpose()?;
-        let wide =
-            if needs_wide(moves.size()?, annotations_len) { Some(wide::Wide::open(with(".cbj"))?) } else { None };
-        let entities = Entities::open(with, page)?;
-        Ok(Database { stem, headers, moves, annotations, wide, entities, format_version: header[0x05], page })
+        let explain = |e| KNOWN.explain(format_version, e);
+        let wide = match needs_wide(moves.size()?, annotations_len) {
+            true => Some(wide::Wide::open(with(".cbj")).map_err(explain)?),
+            false => None,
+        };
+        let entities = Entities::open(with, page).map_err(explain)?;
+        Ok(Database { stem, headers, moves, annotations, wide, entities, format_version, page })
     }
 
     pub fn stem(&self) -> &Path {

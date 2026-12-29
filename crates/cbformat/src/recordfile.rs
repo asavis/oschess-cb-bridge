@@ -11,6 +11,47 @@ use crate::file::DbFile;
 use crate::game::MAX_BATCH_RECORDS;
 use crate::{Error, Result};
 
+/// The versions of a format its reader knows, by what a header file states of
+/// them: the lengths a record may have, and the latest version number.
+pub(crate) struct Known {
+    pub(crate) sizes: &'static [usize],
+    pub(crate) latest: u8,
+}
+
+/// What a header file states of its own format: how long a record is, and the
+/// version number.
+#[derive(Clone, Copy)]
+pub(crate) struct Stated {
+    pub(crate) size: usize,
+    pub(crate) version: u8,
+}
+
+impl Known {
+    /// Why a file `name` is refused that states a record length not known. A
+    /// later version, or records longer than any known, say that ChessBase
+    /// changed the format, as version 6 did (`docs/format-notes.md`), but only
+    /// in a file that is `whole`, made up of the records it states: damage can
+    /// leave any number there.
+    fn refuse(&self, name: &str, stated: Stated, whole: bool) -> Error {
+        let Stated { size, version } = stated;
+        let sizes = self.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(" or ");
+        let what = format!("{name} record size {size} in format version {version}, expected {sizes}");
+        let later = version > self.latest || self.sizes.iter().all(|&known| size > known);
+        if whole && later { Error::Newer(what) } else { Error::Format(what) }
+    }
+
+    /// `e`, met in another file of a database whose header file is read: what
+    /// a later version changed there is not damage either.
+    pub(crate) fn explain(&self, version: u8, e: Error) -> Error {
+        match e {
+            Error::Format(what) if version > self.latest => {
+                Error::Newer(format!("{what}, in format version {version}"))
+            }
+            e => e,
+        }
+    }
+}
+
 /// A file of records numbered from 1, after a header of its own, of which the
 /// first `N` bytes are read. A record may be longer in the file (`stride`):
 /// every method hands over its first `N` bytes alone, so that a caller sees
@@ -26,14 +67,15 @@ pub(crate) struct RecordFile<const N: usize> {
 
 impl<const N: usize> RecordFile<N> {
     /// Opens `path`, a header file whose own header is as long as a record,
-    /// and returns the first `N` bytes of that header too. `stated` reads the
-    /// length of a record from them, or refuses one the reader does not know.
+    /// and returns the first `N` bytes of that header too. `stated` reads from
+    /// them what the file states of its format, which must be one of `known`.
     /// The file's size must be a whole number of records, one at least. `name`
     /// names the file in errors. The record count is taken now.
     pub(crate) fn open(
         path: PathBuf,
         name: &str,
-        stated: impl FnOnce(&[u8; N]) -> Result<usize>,
+        known: &Known,
+        stated: impl FnOnce(&[u8; N]) -> Stated,
     ) -> Result<(Self, [u8; N])> {
         let file = DbFile::open(path)?;
         let len = file.size()?;
@@ -43,10 +85,14 @@ impl<const N: usize> RecordFile<N> {
         }
         let mut header = [0; N];
         file.read_into(0, &mut header)?;
-        let stride = stated(&header)?;
+        let stated = stated(&header);
+        let (stride, size) = (stated.size, stated.size as u64);
+        let whole = size > 0 && len.is_multiple_of(size);
+        if !known.sizes.contains(&stride) {
+            return Err(known.refuse(name, stated, whole));
+        }
         debug_assert!(stride >= N, "a record of {stride} bytes, of which {N} are read");
-        let size = stride as u64;
-        if len < size || !len.is_multiple_of(size) {
+        if !whole {
             return Err(not_whole(stride));
         }
         let count = u32::try_from(len / size - 1)

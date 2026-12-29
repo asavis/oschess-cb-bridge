@@ -30,7 +30,13 @@ pub fn not_found() -> Response {
 }
 
 /// `409 database_unavailable` for a database that is not ready, with the
-/// `state` it is in.
+/// `state` it is in and its `cause` where one is known.
 pub fn unavailable(state: State) -> Response {
-    error_with(409, "database_unavailable", "The database is not ready", |o| o.str("state", state.name()))
+    error_with(409, "database_unavailable", "The database is not ready", |o| {
+        let o = o.str("state", state.name());
+        match state.cause() {
+            Some(cause) => o.str("cause", cause),
+            None => o,
+        }
+    })
 }

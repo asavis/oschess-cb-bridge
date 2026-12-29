@@ -1,5 +1,6 @@
 //! Classic databases written by the fixture's builder, read back whole.
 
+use cbformat::Error;
 use cbformat::cbh::{Database, needs_wide};
 use cbformat::fixture_cbh::{Builder, Tok, encode, move_record};
 use cbformat::game::{GameResult, RecordKind};
@@ -209,6 +210,23 @@ fn damaged_files_are_refused() {
     let mut cbh = original(".cbh");
     cbh[4] = 47;
     with(".cbh", cbh, &refused);
+    // Whole records longer than the known ones, or a later version beside an
+    // entity file not known, are a newer format rather than damage (#418).
+    let newer = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Newer(_))));
+    let mut cbh = original(".cbh");
+    cbh[4] = 48;
+    cbh.resize(cbh.len().next_multiple_of(48), 0);
+    with(".cbh", cbh, &newer);
+    let mut cbp = original(".cbp");
+    cbp[8] ^= 1;
+    let known = original(".cbh");
+    let mut later = known.clone();
+    later[5] = 6;
+    std::fs::write(path(".cbh"), later).unwrap();
+    with(".cbp", cbp.clone(), &newer);
+    std::fs::write(path(".cbh"), known).unwrap();
+    // An error names an entity file by its extension: its name is the user's.
+    with(".cbp", cbp, &|r| assert_eq!(r.err().unwrap().to_string(), "format error: .cbp: bad magic"));
     // An entity file with a bad magic number, a tiny record, or missing.
     let mut cbp = original(".cbp");
     cbp[8] ^= 1;
