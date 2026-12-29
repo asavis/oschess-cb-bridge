@@ -111,13 +111,13 @@ impl Database {
             debug_assert!(READ.contains(&ext), "the classic reader opens {ext}, which cbh::READ does not list");
             file::with_extension(&stem, ext)
         };
-        let headers = RecordFile::open(with(".cbh"), ".cbh")?;
-        let mut header = [0u8; RECORD_SIZE];
-        headers.file().read_into(0, &mut header)?;
-        let record_size = header.be_u16::<0x03>();
-        if record_size as usize != RECORD_SIZE {
-            return Err(Error::Format(format!(".cbh record size {record_size}, expected 46")));
-        }
+        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", |header| {
+            let size = usize::from(header.be_u16::<0x03>());
+            if size != RECORD_SIZE {
+                return Err(Error::Format(format!(".cbh record size {size}, expected 46")));
+            }
+            Ok(size)
+        })?;
         let moves = DbFile::open(with(".cbg"))?;
         let annotations = DbFile::open_optional(with(".cba"))?;
         let annotations_len = annotations.as_ref().map(DbFile::size).transpose()?;

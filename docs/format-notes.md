@@ -9,7 +9,8 @@ disagree with it or add to it.
 
 Every finding below was measured with `cbtool verify` and small probes over:
 
-- a Mega Database 2026 of 11,966,514 records, and
+- a Mega Database 2026 of 11,966,514 records,
+- a database of 12,645,577 records in format version 6 (below), and
 - 306 smaller databases written by ChessBase '26 (282,224 games), among them
   weekly Mega updates, user databases and a database also converted to the
   previous CBH format and compared game by game through an independent CBH
@@ -34,6 +35,28 @@ takes values 0-15, is in every case a subset of the rights the placement allows
 them; word 2 is 0 in all 2,398. Games that castle from a set-up position do so
 only when the high byte grants the right. Read as the description has it, 15
 and 12 would be en passant files, and those games would castle without a right.
+
+## Format version 6: longer header records
+
+ChessBase '27 writes format version 6 where ChessBase 17 to '26 write 5: the
+byte at 0x0d of the `.2cbh` header, and the byte at 11 of the `.2cbg` one. The
+`short` at 0x0a of the `.2cbh` header, the length of its records, is then 208
+rather than 192, the header's own record included.
+
+The first 192 bytes of a record hold what they hold in version 5, each field at
+its old offset. The 16 after them are **unknown**: two `int64`, the first
+−1 in all but 8,673 of 12,645,577 records, the second 88 in 83% of them and 728
+or 729 in 16%. The reader takes the length from the header, reads 192 and 208,
+and refuses any other.
+
+`.2cbg` and `.2cba` records are framed as before, and `.2lid` holds two more
+types of entity after the game tags, which the reader passes over. The strings
+of a game quotation that version 5 leaves empty are filled (below), and one
+type of annotation is new (`0a`, below).
+
+`cbtool verify` passes the version 6 database with no failure: 12,643,364 games,
+1,009,001,336 plies, 6,136 Chess960 games, 2,721 set-up positions, 3,377 null
+moves, and 402,060 records with annotations, none left undecoded.
 
 ## `.2lid` header size varies
 
@@ -135,7 +158,7 @@ and 32 on the move; 8, 10-19, 32-44, 130-138 and 146 (novelty) on the position;
 - The header's six strings are white's last and first name, black's last and
   first name, the site and the event, each a length byte that counts a
   terminating zero.
-- In the 35 bytes after them:
+- In the 12 bytes after them:
 
   | Offset | Size | Field |
   |---|---|---|
@@ -143,25 +166,46 @@ and 32 on the move; 8, 10-19, 32-44, 130-138 and 146 (novelty) on the position;
   | 4 | 1 | the event's type: bit `0x20` blitz, `0x40` rapid, `0x80` correspondence |
   | 6 | 1 | the event's nation |
   | 10 | 1 | the number of rounds |
-  | 28, 30 | `short` | white's and black's rating |
-  | 32 | `short` | the ECO, as a game header's |
-  | 34 | 1 | the result: 0 black won, 1 draw, 2 white won |
 
-  In the 44 bytes after those, the round is byte 8 and the subround byte 9, a
-  signed byte. The other bytes are **unknown**.
+- Then the title of the source the quoted game was published in and its
+  publisher, two strings like the header's; 10 **unknown** bytes; and the
+  quoted game's annotator, a third, as `Last,First`. Version 5 databases hold
+  the three empty; the version 6 one fills them.
+- In the 25 bytes after the annotator:
 
-  The evidence is ChessBase's own PGN export of `MegaBase2026-Update41`, which
+  | Offset | Size | Field |
+  |---|---|---|
+  | 0, 2 | `short` | white's and black's rating |
+  | 4 | `short` | the ECO, as a game header's |
+  | 6 | 1 | the result: 0 black won, 1 draw, 2 white won |
+  | 15 | 1 | the round |
+  | 16 | 1 | the subround, a signed byte |
+
+  The other bytes are **unknown**.
+
+  Of the 259,457 quotations of the version 6 database, 229,457 name a source,
+  and in all but one the title and the publisher are those of one source of its
+  `.2lid`. 58,901 quote a game the database holds once by the players' names,
+  the date and the round, and agree with that game's header on white's rating
+  in 58,561 cases, black's in 58,624, the ECO in 58,664 and the result in
+  58,765. Of 36,875 annotators, 34,696 are persons of its `.2lid`.
+
+  For version 5 the evidence is ChessBase's own PGN export of `MegaBase2026-Update41`, which
   writes each of its 1,671 quotations as text. Read this way, the fields
   reproduce that text exactly for all 1,671 (below). The ECO has no place in
   that text, but decodes to a valid code in all 126,638 quotations of the Mega.
-- The two rating-list names after the `01 00 01 00 00` markers are an `int`
-  length and that many bytes, not the length-byte strings of the header.
-- Of the 29 bytes before the move count, byte 26 is 1 for a quoted game from
-  the standard position. It is 0, once in the Mega, for a set-up start: 64 bytes
-  follow, one per square file by file (1 king, 2 queen, 3 knight, 4 bishop,
-  5 rook, 6 pawn, +8 for black, 0 empty), then 11 bytes that are **unknown**,
-  then the last two of the 29. A set-up quotation's moves are therefore left in
-  its data.
+- A block follows, an `int` length and that many bytes. In every
+  version 5 quotation it is 22 bytes, then the names of the two rating lists,
+  each after `01 00 01 00 00` an `int` length and that many bytes, then 26
+  bytes. So it is in 30,031 quotations of the version 6 database; in the other
+  229,426 it is laid out otherwise, which is **unknown**. The reader passes over
+  it by its length.
+- The byte after the block is 1 for a quoted game from the standard position. It
+  is 0, once in the Mega, for a set-up start: 64 bytes follow, one per square
+  file by file (1 king, 2 queen, 3 knight, 4 bishop, 5 rook, 6 pawn, +8 for
+  black, 0 empty), then 11 bytes that are **unknown**. In both cases 2 bytes
+  more come before the `int` number of moves. A set-up quotation's moves are
+  therefore left in its data.
 - **Moves**, 5 bytes each:
   - the origin square is in the low six bits of the first byte, numbered file by
     file from 0, with bit 6 set on a promotion;
@@ -187,6 +231,10 @@ and 32 on the move; 8, 10-19, 32-44, 130-138 and 146 (novelty) on the position;
       event's board.
 
     A negative subround shows as its 16-bit two's complement, as ChessBase does.
+
+**Estimate** (`0a`): an `int` length, that many bytes of JSON, an object of the
+integers `d`, `l` and `w`, and 4 bytes, `01 00 00 00`. 10 in the version 6
+database, none in the version 5 ones.
 
 **Medals** (`22`): the `int` of medal bits. ChessBase's own PGN writes it as
 `[%mdl <bits>]` (4 in 271 and 8 in 5 of Update41's medals), first in the
