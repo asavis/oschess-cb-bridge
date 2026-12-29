@@ -36,6 +36,12 @@ pub struct Quotation {
     /// 0 black won, 1 draw, 2 white won.
     pub result: u8,
     pub eco: Eco,
+    /// The title of the source the quoted game was published in, its publisher
+    /// and its annotator, stored `Last,First`: 2CBH keeps them, and databases
+    /// before ChessBase '27 hold them empty.
+    pub source: String,
+    pub publisher: String,
+    pub annotator: String,
     /// The quoted moves as stored, origin and destination byte each, for a
     /// 2CBH quotation from the standard position; empty otherwise.
     pub moves: Vec<[u8; 2]>,
@@ -65,6 +71,12 @@ impl Walk<'_> {
     fn byte(&mut self) -> Result<u8, QuoteDamage> {
         self.0.u8().ok_or_else(|| self.damage(PAST_END))
     }
+    /// Where a string lies after its length byte, its terminating zero, which
+    /// that byte counts, included.
+    fn string(&mut self) -> Result<Range<usize>, QuoteDamage> {
+        let n = self.byte()?;
+        self.span(usize::from(n))
+    }
     /// A non-negative `int` length that fits in what is left.
     fn length(&mut self) -> Result<usize, QuoteDamage> {
         let n = self.0.le_i32().ok_or_else(|| self.damage(PAST_END))?;
@@ -79,8 +91,14 @@ impl Walk<'_> {
 /// The damage of a 2CBH quotation whose data ends before its layout does, in
 /// the `.2cba` reader's words.
 const PAST_END: &str = "runs past the end of the record";
-/// The fixed bytes of a 2CBH quotation after its header strings: 35, then 44.
-const FIXED: usize = 35 + 44;
+/// The bytes of a 2CBH quotation after its six header strings: the date, the
+/// event's type and nation, and the number of rounds.
+const EVENT: usize = 12;
+/// The unknown bytes between its publisher and its annotator.
+const BEFORE_ANNOTATOR: usize = 10;
+/// The bytes after its annotator: the ratings, the ECO, the result and the
+/// round.
+const GAME: usize = 25;
 
 /// Where [`quote_offsets`] found a 2CBH quotation damaged: the offset in its
 /// data, and what is wrong there.
@@ -97,8 +115,12 @@ pub(crate) struct QuoteOffsets {
     /// terminating zero: white's last and first name, black's last and first
     /// name, the site and the event.
     pub(crate) strings: [Range<usize>; 6],
-    /// The 35 + 44 fixed bytes after them.
-    pub(crate) fixed: Range<usize>,
+    /// The [`EVENT`] bytes after them.
+    pub(crate) event: Range<usize>,
+    /// The source's title, its publisher and the annotator, as the strings.
+    pub(crate) origin: [Range<usize>; 3],
+    /// The [`GAME`] bytes after the annotator.
+    pub(crate) game: Range<usize>,
     /// The quoted game starts from a set-up position.
     pub(crate) set_up: bool,
     /// The moves, 5 bytes each.
@@ -112,29 +134,27 @@ pub(crate) struct QuoteOffsets {
 /// the `.2cba` reader skips a quotation by it, and [`Quotation::parse_2cbh`]
 /// reads each field where it finds it. The layout: `01`, the mode, two
 /// unknown bytes, `int` 1 and a zero; six strings, each a length byte that
-/// counts its terminating zero; 35 + 44 fixed bytes; two rating lists, each
-/// `01 00 01 00 00`, an `int` length and that many bytes; 26 bytes; the start,
-/// 1 for the standard position, or 0 and a set-up position's 64 squares and 11
-/// bytes; 2 bytes; an `int` count of 5-byte moves; and 4 bytes. `Ok(None)` for
-/// a start of unknown meaning.
+/// counts its terminating zero; [`EVENT`] bytes; the source's title and its
+/// publisher, two more such strings; [`BEFORE_ANNOTATOR`] bytes; the annotator,
+/// another; [`GAME`] bytes; a block, an `int` length and that many bytes, which
+/// holds the rating lists and is not laid out alike in every quotation; the
+/// start, 1 for the standard position, or 0 and a set-up position's 64 squares
+/// and 11 bytes; 2 bytes; an `int` count of 5-byte moves; and 4 bytes.
+/// `Ok(None)` for a start of unknown meaning.
 pub(crate) fn quote_offsets(data: &[u8]) -> Result<Option<QuoteOffsets>, QuoteDamage> {
     let mut c = Walk(Cursor::new(data));
     if c.byte()? != 1 {
         return Err(c.damage("expected 01"));
     }
     c.span(2 + 2 + 4 + 1)?; // mode, unknown, int 1, zero
-    let mut string = || {
-        let n = c.byte()?; // counts the terminating zero
-        c.span(usize::from(n))
-    };
-    let strings = [string()?, string()?, string()?, string()?, string()?, string()?];
-    let fixed = c.span(FIXED)?;
-    for _ in 0..2 {
-        c.span(5)?; // 01 00 01 00 00
-        let n = c.length()?;
-        c.span(n)?;
-    }
-    c.span(26)?;
+    let strings = [c.string()?, c.string()?, c.string()?, c.string()?, c.string()?, c.string()?];
+    let event = c.span(EVENT)?;
+    let (source, publisher) = (c.string()?, c.string()?);
+    c.span(BEFORE_ANNOTATOR)?;
+    let origin = [source, publisher, c.string()?];
+    let game = c.span(GAME)?;
+    let block = c.length()?;
+    c.span(block)?;
     let set_up = match c.byte()? {
         1 => false,
         // A set-up start: 64 squares file by file, then 11 bytes of side to
@@ -149,7 +169,7 @@ pub(crate) fn quote_offsets(data: &[u8]) -> Result<Option<QuoteOffsets>, QuoteDa
     let n = c.length()?;
     let moves = c.span(n.checked_mul(5).ok_or_else(|| c.damage("quotation move count"))?)?;
     c.span(4)?;
-    Ok(Some(QuoteOffsets { strings, fixed, set_up, moves, len: c.0.at() }))
+    Ok(Some(QuoteOffsets { strings, event, origin, game, set_up, moves, len: c.0.at() }))
 }
 
 impl Quotation {
@@ -158,25 +178,30 @@ impl Quotation {
     /// when it does not have the known layout.
     pub fn parse_2cbh(data: &[u8]) -> Option<Quotation> {
         let at = quote_offsets(data).ok()??;
-        let [wl, wf, bl, bf, site, event] =
-            at.strings.map(|s| data.get(s).map(|s| decode_text(s.strip_suffix(&[0]).unwrap_or(s))));
-        let fixed: &[u8; FIXED] = data.get(at.fixed)?.try_into().ok()?;
+        let text = |s: Range<usize>| data.get(s).map(|s| decode_text(s.strip_suffix(&[0]).unwrap_or(s)));
+        let [wl, wf, bl, bf, site, event] = at.strings.map(text);
+        let [source, publisher, annotator] = at.origin.map(text);
+        let about: &[u8; EVENT] = data.get(at.event)?.try_into().ok()?;
+        let game: &[u8; GAME] = data.get(at.game)?.try_into().ok()?;
         let moves = if at.set_up {
             Vec::new()
         } else {
             data.get(at.moves)?.as_chunks::<5>().0.iter().map(|m| [m[0], m[1]]).collect()
         };
         Some(Quotation {
-            white: QuotedPlayer { last: wl?, first: wf?, elo: fixed.le_u16::<28>() },
-            black: QuotedPlayer { last: bl?, first: bf?, elo: fixed.le_u16::<30>() },
+            white: QuotedPlayer { last: wl?, first: wf?, elo: game.le_u16::<0>() },
+            black: QuotedPlayer { last: bl?, first: bf?, elo: game.le_u16::<2>() },
             event: event?,
             site: site?,
-            date: Date(fixed.le_i32::<0>()),
-            kind: fixed[4],
-            round: fixed[43],
-            subround: fixed[44] as i8,
-            result: fixed[34],
-            eco: Eco::from_field(fixed.le_u16::<32>()),
+            date: Date(about.le_i32::<0>()),
+            kind: about[4],
+            round: game[15],
+            subround: game[16] as i8,
+            result: game[6],
+            eco: Eco::from_field(game.le_u16::<4>()),
+            source: source?,
+            publisher: publisher?,
+            annotator: annotator?,
             moves,
             set_up: at.set_up,
         })

@@ -8,6 +8,10 @@ use cbformat::v2::{Database, Token};
 /// `games` games of 0 to 6 plies of 1.e4 e5 2.Nf3 Nc6 3.Bb5 a6, their move
 /// records back to back except game `moved`'s, which is appended at the end.
 fn fixture(games: u32, moved: u32) -> TempDb {
+    builder(games, moved).write(&format!("batch-{games}-{moved}"))
+}
+
+fn builder(games: u32, moved: u32) -> Builder {
     use Color::{Black as B, White as W};
     use Piece::{Bishop, Knight, Pawn};
     let line = [
@@ -32,7 +36,7 @@ fn fixture(games: u32, moved: u32) -> TempDb {
     for g in 1..=games {
         b.game(offsets[g as usize])[0x58] = (g % 3) as u8;
     }
-    b.write(&format!("batch-{games}-{moved}"))
+    b
 }
 
 fn tokens(db: &Database, id: u32) -> Vec<Token> {
@@ -234,4 +238,63 @@ fn read_records_fills_the_callers_buffer() {
     assert_eq!(db.read_records(0, &mut buf).unwrap(), 0);
     assert_eq!(db.read_records(31, &mut buf).unwrap(), 0);
     assert_eq!(db.read_records(1, &mut [0u8; 100]).unwrap(), 0, "a buffer smaller than a record reads none");
+}
+
+/// A database of format version 6, whose `.2cbh` records are 208 bytes long,
+/// reads as the same database of version 5 however its records are read: alone,
+/// in runs, in batches with their moves, and into a caller's buffer, whatever
+/// number of records that holds.
+#[test]
+fn records_of_version_6_read_as_those_of_version_5() {
+    let (old, new) = (builder(300, 10).write("batch-version-5"), builder(300, 10).version_6().write("batch-version-6"));
+    let (old, new) = (Database::open(old.base()).unwrap(), Database::open(new.base()).unwrap());
+    assert_eq!((old.format_version(), new.format_version()), (5, 6));
+    assert_eq!((old.record_count(), new.record_count()), (300, 300));
+    for id in 1..=300 {
+        assert_eq!(new.record(id).unwrap().bytes(), old.record(id).unwrap().bytes(), "record {id}");
+    }
+    assert!(new.record(301).is_err());
+    let bytes =
+        |records: Vec<cbformat::v2::Record>| -> Vec<Vec<u8>> { records.iter().map(|r| r.bytes().to_vec()).collect() };
+    for size in [1, 2, 11, 12, 13, 14, 25, 26, 27, 64, 299, 300, 1000] {
+        for first in [1, 2, 150, 290, 300] {
+            let last = first + size - 1;
+            assert_eq!(bytes(new.records(first, last).unwrap()), bytes(old.records(first, last).unwrap()));
+            let batch = new.batch(first, last).unwrap();
+            for id in batch.ids() {
+                let r = batch.record(id).unwrap();
+                let got: Vec<Token> = batch.moves_of(&r).unwrap().moves().unwrap().tokens().collect();
+                assert_eq!(got, tokens(&old, id), "moves of {id} from a batch of {size}");
+            }
+            // A buffer with room for part of a record more.
+            let (mut a, mut b) = (vec![0u8; size as usize * 192 + 100], vec![0u8; size as usize * 192 + 100]);
+            let read = new.read_records(first, &mut a).unwrap();
+            assert_eq!(read, size.min(301 - first), "{size} records from {first}");
+            assert_eq!(read, old.read_records(first, &mut b).unwrap());
+            assert!(a == b, "{size} records from {first}, and nothing written past them");
+        }
+    }
+}
+
+/// A `.2cbh` of another record length, or one that is not a whole number of
+/// the records its header states, is refused.
+#[test]
+fn a_header_file_of_another_record_length_is_refused() {
+    use std::io::{Seek, SeekFrom, Write};
+    let f = builder(20, 0).version_6().write("batch-lengths");
+    let path = f.dir().join("db.2cbh");
+    let whole = std::fs::read(&path).unwrap();
+    let error = || Database::open(f.base()).err().map(|e| e.to_string()).unwrap_or_default();
+    for (stated, expected) in [(192u16, "not a multiple of 192"), (224, "record size 224"), (0, "record size 0")] {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(0x0a)).unwrap();
+        file.write_all(&stated.to_le_bytes()).unwrap();
+        assert!(error().contains(expected), "{stated}: {}", error());
+    }
+    for cut in [whole.len() - 1, whole.len() - 16, 207, 192, 191, 0] {
+        std::fs::write(&path, &whole[..cut]).unwrap();
+        assert!(error().contains("is not a multiple of"), "cut to {cut}: {}", error());
+    }
+    std::fs::write(&path, &whole).unwrap();
+    assert_eq!(Database::open(f.base()).unwrap().record_count(), 20);
 }

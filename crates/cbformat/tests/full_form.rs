@@ -46,6 +46,8 @@ struct Spec<'a> {
     round: u8,
     subround: u8,
     result: u8,
+    /// The source's title, its publisher and the annotator, in 2CBH.
+    origin: [&'a str; 3],
     /// Origin and destination byte of each move.
     moves: &'a [[u8; 2]],
     set_up: bool,
@@ -63,6 +65,7 @@ impl Default for Spec<'_> {
             round: 3,
             subround: 0,
             result: 2,
+            origin: [""; 3],
             moves: &[],
             set_up: false,
         }
@@ -80,27 +83,38 @@ fn quote_2cbh(s: &Spec<'_>) -> Vec<u8> {
     d.extend([0, 0]);
     d.extend(int(1));
     d.push(0);
-    for t in [s.white.0, s.white.1, s.black.0, s.black.1, s.site, s.event] {
+    let string = |d: &mut Vec<u8>, t: &str| {
         d.push(t.len() as u8 + 1);
         d.extend(t.as_bytes());
         d.push(0);
+    };
+    for t in [s.white.0, s.white.1, s.black.0, s.black.1, s.site, s.event] {
+        string(&mut d, t);
     }
-    let mut fixed = [0u8; 79];
-    fixed[0..4].copy_from_slice(&date(s).to_le_bytes());
-    fixed[4] = s.kind;
-    fixed[28..30].copy_from_slice(&s.white.2.to_le_bytes());
-    fixed[30..32].copy_from_slice(&s.black.2.to_le_bytes());
-    fixed[32..34].copy_from_slice(&((20 + 1) * 128u16).to_le_bytes()); // A20
-    fixed[34] = s.result;
-    fixed[43] = s.round;
-    fixed[44] = s.subround;
-    d.extend(fixed);
+    d.extend(date(s).to_le_bytes());
+    d.extend([s.kind, 0, 0, 0, 0, 0, 0, 0]);
+    let [source, publisher, annotator] = s.origin;
+    string(&mut d, source);
+    string(&mut d, publisher);
+    d.extend([0; 10]);
+    string(&mut d, annotator);
+    let mut game = [0u8; 25];
+    game[0..2].copy_from_slice(&s.white.2.to_le_bytes());
+    game[2..4].copy_from_slice(&s.black.2.to_le_bytes());
+    game[4..6].copy_from_slice(&((20 + 1) * 128u16).to_le_bytes()); // A20
+    game[6] = s.result;
+    game[15] = s.round;
+    game[16] = s.subround;
+    d.extend(game);
+    let mut block = vec![0u8; 22];
     for list in ["FIDE", ""] {
-        d.extend([1, 0, 1, 0, 0]);
-        d.extend(int(list.len()));
-        d.extend(list.as_bytes());
+        block.extend([1, 0, 1, 0, 0]);
+        block.extend(int(list.len()));
+        block.extend(list.as_bytes());
     }
-    d.extend([0; 26]);
+    block.extend([0; 26]);
+    d.extend(int(block.len()));
+    d.extend(block);
     if s.set_up {
         d.push(0);
         d.extend([0; 75]);
@@ -367,6 +381,53 @@ fn the_chessbase_text_follows_chessbase() {
     );
     let q = Quotation::parse_2cbh(&quote_2cbh(&Spec::default())).unwrap();
     assert_eq!((q.date, q.white.elo, q.black.last.as_str()), (Date(1858 << 9 | 12 << 5 | 20), 2690, "Anderssen"));
+}
+
+/// A quotation that names its source, publisher and annotator, as '27 writes
+/// them, is read past to its end: what follows it on the move is kept, and its
+/// fields after those strings are read where they then lie.
+#[test]
+fn a_quotation_with_its_source_ends_where_the_next_annotation_starts() {
+    let spec = Spec {
+        origin: ["Example 12", "Sample House", "Löwe, Anna"],
+        subround: 2,
+        moves: &[[sq("e2"), sq("e4")]],
+        ..Spec::default()
+    };
+    let after = text(false, language::ENGLISH, "after");
+    let content = annotations(&[(0, vec![other(0x13, &quote_2cbh(&spec)), after])]);
+    let db = one_game("full-quote-source", &two_moves(), Some(&content));
+    let (full, status) = render(&db, true);
+    assert_eq!(status, AnnotationStatus::Complete);
+    for field in [
+        "whiteElo=2690;",
+        "blackElo=2600;",
+        "round=3;subround=2;eco=A20;",
+        "source=Example%2012;publisher=Sample%20House;annotator=L%C3%B6we%2C%20Anna;",
+        "moves=1.%20e4;",
+        "{[%lang en] after}",
+    ] {
+        assert!(full.contains(field), "{field}: {full}");
+    }
+    let reading = render(&db, false).0;
+    assert!(reading.contains("Casual game Paris 1858 (3.2)") && reading.contains("after"), "{reading}");
+}
+
+/// A win, draw and loss estimate is read past by its length and the 4 bytes
+/// after it, and kept as its data; one cut short is damage.
+#[test]
+fn an_estimate_is_read_past_and_kept() {
+    let json = br#"{"d":600,"l":100,"w":300}"#;
+    let estimate = |n: usize| [&int(n)[..], json, &[1, 0, 0, 0]].concat();
+    let after = || text(false, language::ENGLISH, "after");
+    let content = annotations(&[(0, vec![other(0x0a, &estimate(json.len())), after()])]);
+    let db = one_game("full-estimate", &two_moves(), Some(&content));
+    let (full, status) = render(&db, true);
+    assert_eq!(status, AnnotationStatus::Complete);
+    assert!(full.contains("[%cbraw type=0a;data=") && full.contains("{[%lang en] after}"), "{full}");
+    assert_eq!(render(&db, false).0, "1. e4 {after} 1... e5");
+    let long = annotations(&[(0, vec![other(0x0a, &estimate(1 << 20)), after()])]);
+    assert!(GameAnnotations::parse(&long).is_err());
 }
 
 #[test]

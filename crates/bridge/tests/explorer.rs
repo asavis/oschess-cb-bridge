@@ -22,7 +22,7 @@ use cbformat::v2::Database;
 use chesscore::{Board, Color as CColor, Move, Piece as CPiece};
 
 mod common;
-use common::{TestBridge, answered, app_of, board_after, fen_param, get, index_dir, objects};
+use common::{TestBridge, answered, app_of, board_after, fen_param, get, index_dir, objects, without_generation};
 
 /// A standard game of `ucis` with `result` (0 black, 1 draw, 2 white) and
 /// ratings; its record, for further changes.
@@ -44,6 +44,10 @@ fn game<'a>(b: &'a mut Builder, ucis: &str, result: u8, elo: (i16, i16)) -> &'a 
 /// deleted; game 6 is Chess960 from the standard arrangement; game 7 is 30
 /// plies long and alone past its fourth.
 fn database(name: &str) -> TempDb {
+    games().write(name)
+}
+
+fn games() -> Builder {
     let mut b = Builder::new();
     game(&mut b, "e2e4 e7e5 g1f3 b8c6", 2, (2400, 2300));
     game(&mut b, "e2e4 e7e5 g1f3 b8c6 f1b5", 1, (2600, 2600));
@@ -64,7 +68,7 @@ fn database(name: &str) -> TempDb {
         (2200, 2200),
     );
     b.lid(lid_header(1024, 1));
-    b.write(name)
+    b
 }
 
 /// A classic game of `ucis` with `result` and ratings, as [`game`] writes a
@@ -189,6 +193,34 @@ fn a_classic_copy_is_indexed_the_same() {
     drop((two, classic));
     std::fs::remove_dir_all(&two_dir).unwrap();
     std::fs::remove_dir_all(&classic_dir).unwrap();
+}
+
+/// A database of format version 6, whose header records are longer, is ready
+/// and answers as one of version 5 does: its rows, its positions, and its
+/// games as PGN.
+#[test]
+fn a_database_of_format_version_6_answers_the_same() {
+    let answers = |db: &TempDb, name: &str| {
+        let dir = index_dir(name);
+        let (bridge, id) = TestBridge::database(db, &dir);
+        let of = |path: &str| {
+            let (status, body) = get(bridge.port, &format!("/v1/databases/{id}/{path}"));
+            assert_eq!(status, 200, "{path}: {body}");
+            without_generation(&body)
+        };
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let explorer = format!("explorer?fen={}", fen_param(start));
+        answered(bridge.port, &format!("/v1/databases/{id}/{explorer}"));
+        let listed = get(bridge.port, "/v1/databases").1;
+        assert!(listed.contains(r#""state":"ready""#), "{listed}");
+        let all = [of(&explorer), of("games"), of("games?sort=whiteElo-desc"), of("games/4")];
+        drop(bridge);
+        std::fs::remove_dir_all(&dir).unwrap();
+        all
+    };
+    let five = answers(&database("explorer-version-5"), "version-5");
+    assert!(five[0].contains(r#""index":{"records":7,"games":5}"#) && five[3].contains("4. O-O"), "{five:?}");
+    assert_eq!(answers(&games().version_6().write("explorer-version-6"), "version-6"), five);
 }
 
 /// The game of a move record just over the index's limit is left out and
