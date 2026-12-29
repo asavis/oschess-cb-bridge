@@ -83,17 +83,17 @@ impl<const N: usize> RecordFile<N> {
         if past == 0 {
             return self.file.read_into(self.at(first), buf);
         }
-        let (mut done, mut next) = (0, first);
+        let (mut done, mut at) = (0, self.at(first));
         while done < buf.len() {
             let rest = &mut buf[done..];
             // The last record's bytes past the first `N` are left out.
             let fits = (rest.len() + past) / self.stride;
-            self.file.read_into(self.at(next), &mut rest[..fits * self.stride - past])?;
+            self.file.read_into(at, &mut rest[..fits * self.stride - past])?;
             for i in 1..fits {
                 rest.copy_within(i * self.stride..i * self.stride + N, i * N);
             }
             done += fits * N;
-            next += fits as u32;
+            at += (fits * self.stride) as u64;
         }
         Ok(())
     }

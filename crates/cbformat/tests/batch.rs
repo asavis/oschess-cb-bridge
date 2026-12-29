@@ -131,22 +131,29 @@ fn a_batch_past_the_end_or_empty_reads_nothing() {
     assert!(empty.record(21).is_err());
 }
 
-/// The last id `u32::MAX` is read without overflow. The header file is sparse:
-/// 824 GB long and a few bytes on disk, which needs a Unix file system.
+/// The last id `u32::MAX` is read without overflow, in records of either
+/// length. The header file is sparse: 824 GB long, or 893, and a few bytes on
+/// disk, which needs a Unix file system.
 #[cfg(unix)]
 #[test]
 fn the_largest_record_id_is_read_without_overflow() {
-    let f = fixture(22, 0);
-    let file = std::fs::OpenOptions::new().write(true).open(f.dir().join("db.2cbh")).unwrap();
-    file.set_len((u64::from(u32::MAX) + 1) * 192).unwrap();
-    let db = Database::open(f.base()).unwrap();
-    assert_eq!(db.record_count(), u32::MAX);
-    let ids: Vec<u32> = db.records(u32::MAX - 2, u32::MAX).unwrap().iter().map(|r| r.id()).collect();
-    assert_eq!(ids, [u32::MAX - 2, u32::MAX - 1, u32::MAX]);
-    assert_eq!(db.records(u32::MAX, u32::MAX).unwrap().len(), 1);
-    let batch = db.batch(u32::MAX, u32::MAX).unwrap();
-    assert_eq!(batch.ids(), u32::MAX..=u32::MAX);
-    assert_eq!(batch.record(u32::MAX).unwrap().bytes(), db.record(u32::MAX).unwrap().bytes());
+    for (size, f) in [(192, fixture(22, 0)), (208, builder(22, 0).version_6().write("batch-largest-id"))] {
+        let file = std::fs::OpenOptions::new().write(true).open(f.dir().join("db.2cbh")).unwrap();
+        file.set_len((u64::from(u32::MAX) + 1) * size).unwrap();
+        let db = Database::open(f.base()).unwrap();
+        assert_eq!(db.record_count(), u32::MAX);
+        let ids: Vec<u32> = db.records(u32::MAX - 2, u32::MAX).unwrap().iter().map(|r| r.id()).collect();
+        assert_eq!(ids, [u32::MAX - 2, u32::MAX - 1, u32::MAX]);
+        assert_eq!(db.records(u32::MAX, u32::MAX).unwrap().len(), 1);
+        let batch = db.batch(u32::MAX, u32::MAX).unwrap();
+        assert_eq!(batch.ids(), u32::MAX..=u32::MAX);
+        assert_eq!(batch.record(u32::MAX).unwrap().bytes(), db.record(u32::MAX).unwrap().bytes());
+        for held in [1, 3, 40] {
+            let mut buf = vec![0u8; held as usize * 192];
+            assert_eq!(db.read_records(u32::MAX, &mut buf).unwrap(), 1, "one record of {size} bytes into {held}");
+            assert_eq!(db.read_records(u32::MAX - 2, &mut buf).unwrap(), held.min(3));
+        }
+    }
 }
 
 /// A move record 4 GiB past a batch's span is read on its own. On a 32-bit
