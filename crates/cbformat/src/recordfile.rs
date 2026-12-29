@@ -1,4 +1,4 @@
-//! What the readers share: a file of fixed-size records numbered from 1, as a
+//! What the readers share: a file of equally long records numbered from 1, as a
 //! database keeps its game headers and a PGN file's index its games, and the
 //! span of a move or annotation file that a run of those records points at.
 //! Each rule on the untrusted counts and offsets of these files is written
@@ -11,34 +11,53 @@ use crate::file::DbFile;
 use crate::game::MAX_BATCH_RECORDS;
 use crate::{Error, Result};
 
-/// A file of `N`-byte records numbered from 1, after a header of its own.
+/// A file of records numbered from 1, after a header of its own, of which the
+/// first `N` bytes are read. A record may be longer in the file (`stride`):
+/// every method hands over its first `N` bytes alone, so that a caller sees
+/// one kind of record whichever length the file keeps.
 pub(crate) struct RecordFile<const N: usize> {
     file: DbFile,
     /// Where record 1 starts.
     first_at: u64,
+    /// The bytes of a record in the file, `N` at least.
+    stride: usize,
     count: u32,
 }
 
 impl<const N: usize> RecordFile<N> {
-    /// Opens `path`, a header file whose own header is as long as a record:
-    /// its size must be a whole number of records, one at least. `name`
+    /// Opens `path`, a header file whose own header is as long as a record,
+    /// and returns the first `N` bytes of that header too. `stated` reads the
+    /// length of a record from them, or refuses one the reader does not know.
+    /// The file's size must be a whole number of records, one at least. `name`
     /// names the file in errors. The record count is taken now.
-    pub(crate) fn open(path: PathBuf, name: &str) -> Result<Self> {
+    pub(crate) fn open(
+        path: PathBuf,
+        name: &str,
+        stated: impl FnOnce(&[u8; N]) -> Result<usize>,
+    ) -> Result<(Self, [u8; N])> {
         let file = DbFile::open(path)?;
         let len = file.size()?;
-        let size = N as u64;
+        let not_whole = |size: usize| Error::Format(format!("{name} size {len} is not a multiple of {size}"));
+        if len < N as u64 {
+            return Err(not_whole(N));
+        }
+        let mut header = [0; N];
+        file.read_into(0, &mut header)?;
+        let stride = stated(&header)?;
+        debug_assert!(stride >= N, "a record of {stride} bytes, of which {N} are read");
+        let size = stride as u64;
         if len < size || !len.is_multiple_of(size) {
-            return Err(Error::Format(format!("{name} size {len} is not a multiple of {N}")));
+            return Err(not_whole(stride));
         }
         let count = u32::try_from(len / size - 1)
             .map_err(|_| Error::Format(format!("{name} size {len} holds more than 2^32 records")))?;
-        Ok(RecordFile { file, first_at: size, count })
+        Ok((RecordFile { file, first_at: size, stride, count }, header))
     }
 
-    /// `file`, whose `count` records start at `first_at`; the caller has
-    /// checked that the file is long enough for them.
+    /// `file`, whose `count` records of `N` bytes start at `first_at`; the
+    /// caller has checked that the file is long enough for them.
     pub(crate) fn new(file: DbFile, first_at: u64, count: u32) -> Self {
-        RecordFile { file, first_at, count }
+        RecordFile { file, first_at, stride: N, count }
     }
 
     pub(crate) fn file(&self) -> &DbFile {
@@ -51,10 +70,35 @@ impl<const N: usize> RecordFile<N> {
 
     /// Where record `id` starts; `id` is 1 at least.
     fn at(&self, id: u32) -> u64 {
-        self.first_at + u64::from(id - 1) * N as u64
+        self.first_at + u64::from(id - 1) * self.stride as u64
     }
 
-    /// The bytes of 1-based record `id`.
+    /// Fills `buf`, whole `N`-byte records, with the records from `first`,
+    /// all of them in the file. Records no longer than that are one read. Of
+    /// longer ones, each read takes as many as the rest of `buf` holds with
+    /// what follows their first `N` bytes, and closes them up in place, so it
+    /// too allocates nothing: a buffer of 16,384 records takes five reads.
+    fn fill(&self, first: u32, buf: &mut [u8]) -> Result<()> {
+        let past = self.stride - N;
+        if past == 0 {
+            return self.file.read_into(self.at(first), buf);
+        }
+        let (mut done, mut at) = (0, self.at(first));
+        while done < buf.len() {
+            let rest = &mut buf[done..];
+            // The last record's bytes past the first `N` are left out.
+            let fits = (rest.len() + past) / self.stride;
+            self.file.read_into(at, &mut rest[..fits * self.stride - past])?;
+            for i in 1..fits {
+                rest.copy_within(i * self.stride..i * self.stride + N, i * N);
+            }
+            done += fits * N;
+            at += (fits * self.stride) as u64;
+        }
+        Ok(())
+    }
+
+    /// The first `N` bytes of 1-based record `id`.
     pub(crate) fn record(&self, id: u32) -> Result<[u8; N]> {
         if id == 0 || id > self.count {
             return Err(Error::NoSuchGame(id));
@@ -64,8 +108,8 @@ impl<const N: usize> RecordFile<N> {
         Ok(b)
     }
 
-    /// Reads the records from `first` into `buf`, as many as it holds up to
-    /// the last record, in one read, and returns how many it read: none when
+    /// Reads the records from `first` into `buf`, `N` bytes each, as many as
+    /// it holds up to the last record, and returns how many it read: none when
     /// `first` is 0 or past the end. It allocates nothing.
     pub(crate) fn read_records(&self, first: u32, buf: &mut [u8]) -> Result<u32> {
         if first == 0 || first > self.count {
@@ -73,7 +117,7 @@ impl<const N: usize> RecordFile<N> {
         }
         let fits = u32::try_from(buf.len() / N).unwrap_or(u32::MAX);
         let count = fits.min(self.count - first + 1);
-        self.file.read_into(self.at(first), &mut buf[..count as usize * N])?;
+        self.fill(first, &mut buf[..count as usize * N])?;
         Ok(count)
     }
 
@@ -85,15 +129,14 @@ impl<const N: usize> RecordFile<N> {
     }
 
     /// Records `first..=last`, clamped as [`RecordFile::clamp`] clamps them,
-    /// in one read, each as `make` makes it from its id and bytes.
+    /// each as `make` makes it from its id and bytes.
     pub(crate) fn records<R>(&self, first: u32, last: u32, make: impl Fn(u32, &[u8; N]) -> R) -> Result<Vec<R>> {
         let run = self.run(first, last, false)?;
         Ok(run.records().iter().zip(run.ids()).map(|(b, id)| make(id, b)).collect())
     }
 
     /// Records `first..=last`, clamped as [`RecordFile::clamp`] clamps them,
-    /// in one read, with the record after them when `next` asks for it and
-    /// there is one.
+    /// with the record after them when `next` asks for it and there is one.
     pub(crate) fn run(&self, first: u32, last: u32, next: bool) -> Result<Run<N>> {
         let (first, last) = self.clamp(first, last);
         if first > last {
@@ -102,7 +145,8 @@ impl<const N: usize> RecordFile<N> {
         let upto = if next { last.saturating_add(1).min(self.count) } else { last };
         let count = (upto - first + 1) as usize;
         debug_assert!(count <= MAX_BATCH_RECORDS as usize + 1);
-        let bytes = self.file.read(self.at(first), count * N)?;
+        let mut bytes = vec![0; count * N];
+        self.fill(first, &mut bytes)?;
         Ok(Run { first, last, next: upto > last, bytes })
     }
 }

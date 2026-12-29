@@ -72,6 +72,14 @@ pub(super) fn annotation(r: &mut Reader<'_>, t: u16) -> Result<Option<Annotation
             r.skip(38)?;
             other(t)
         }
+        // A win, draw and loss estimate in JSON, an `int` length and that many
+        // bytes, then 4 bytes (docs/format-notes.md).
+        0x0a => {
+            let n = r.len()?;
+            r.skip(n)?;
+            r.skip(4)?;
+            other(t)
+        }
         0x26 => {
             r.expect_one()?;
             let n = r.len()?;
@@ -147,9 +155,9 @@ fn training_list(r: &mut Reader<'_>) -> Result<()> {
     Ok(())
 }
 
-/// A game quotation, skipped as [`quote_offsets`] walks it: header strings,
-/// fixed blocks, rating lists, the start position when it is not the standard
-/// one, and moves. `false` for a start marker of unknown meaning.
+/// A game quotation, skipped as [`quote_offsets`] walks it: strings, fixed
+/// bytes, a block of its own length, the start position when it is not the
+/// standard one, and moves. `false` for a start marker of unknown meaning.
 fn quotation(r: &mut Reader<'_>) -> Result<bool> {
     match quote_offsets(r.rest()) {
         Ok(Some(q)) => r.skip(q.len).map(|()| true),

@@ -34,7 +34,13 @@ use crate::file::{self, DbFile};
 use crate::game::{GameAnnotations, Names};
 use crate::recordfile::{RecordFile, Run, span};
 
+/// The bytes of a `.2cbh` record the reader uses, which are all of it up to
+/// format version 5. Version 6 keeps every one of them where it was.
 pub const HEADER_RECORD_SIZE: usize = 192;
+/// The lengths a record may have in the file, as its header states them: 192
+/// bytes up to format version 5, and 208 in version 6, which ChessBase '27
+/// writes: 16 more at its end, not read (`docs/format-notes.md`).
+pub const RECORD_SIZES: [usize; 2] = [HEADER_RECORD_SIZE, 208];
 
 /// The extensions of the files that make up a database.
 pub const EXTENSIONS: [&str; 6] = [".2cbh", ".2cbg", ".2cba", ".2lid", ".2lgd", ".2lcd"];
@@ -70,13 +76,13 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let stem = file::stem(path.as_ref(), "2cbh");
         let with = |ext: &str| file::with_extension(&stem, ext);
-        let headers = RecordFile::open(with(".2cbh"), ".2cbh")?;
-        let mut header = [0u8; HEADER_RECORD_SIZE];
-        headers.file().read_into(0, &mut header)?;
-        let record_size = header.le_i16::<0x0a>();
-        if record_size as usize != HEADER_RECORD_SIZE {
-            return Err(Error::Format(format!(".2cbh record size {record_size}, expected 192")));
-        }
+        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", |header| {
+            let size = usize::from(header.le_u16::<0x0a>());
+            if !RECORD_SIZES.contains(&size) {
+                return Err(Error::Format(format!(".2cbh record size {size}, expected 192 or 208")));
+            }
+            Ok(size)
+        })?;
         let moves = DbFile::open(with(".2cbg"))?;
         let annotations = DbFile::open_optional(with(".2cba"))?;
         let entities = Entities::new(DbFile::open(with(".2lid"))?)?;
@@ -160,10 +166,11 @@ impl Database {
     }
 
     /// Reads the header records from `first` into `buf`, as many as it holds
-    /// (192 bytes each) up to the last record, in one read, and returns how
-    /// many it read: none when `first` is 0 or past the end. It allocates
-    /// nothing, so a caller that scans many records reuses one buffer whose
-    /// memory it has accounted for; [`Record::from_bytes`] makes the records.
+    /// ([`HEADER_RECORD_SIZE`] bytes each, whatever a record's length in the
+    /// file) up to the last record, and returns how many it read: none when
+    /// `first` is 0 or past the end. It allocates nothing, so a caller that
+    /// scans many records reuses one buffer whose memory it has accounted for;
+    /// [`Record::from_bytes`] makes the records.
     pub fn read_records(&self, first: u32, buf: &mut [u8]) -> Result<u32> {
         self.headers.read_records(first, buf)
     }
