@@ -43,11 +43,11 @@ impl Known {
     }
 
     /// Why another file of a database of format `version` is refused whose
-    /// `header`, all of it there, is not laid out as the reader knows: a later
-    /// version may have changed it. A blank one is damage in any version, and
-    /// so is a file cut short, which its reader refuses without asking here.
-    pub(crate) fn odd(&self, version: u8, header: &[u8], what: String) -> Error {
-        if version > self.latest && header.iter().any(|&b| b != 0) {
+    /// header states more than the reader takes: a later version may have
+    /// added it. A reader asks here for nothing else: what is less than known
+    /// or runs past the file is damage in any version.
+    pub(crate) fn beyond(&self, version: u8, what: String) -> Error {
+        if version > self.latest {
             Error::Newer(format!("{what}, in format version {version}"))
         } else {
             Error::Format(what)
@@ -55,8 +55,8 @@ impl Known {
     }
 }
 
-/// [`Known::odd`] for the version of the database being opened.
-pub(crate) type Odd<'a> = &'a dyn Fn(&[u8], String) -> Error;
+/// [`Known::beyond`] for the version of the database being opened.
+pub(crate) type Beyond<'a> = &'a dyn Fn(String) -> Error;
 
 /// A file of records numbered from 1, after a header of its own, of which the
 /// first `N` bytes are read. A record may be longer in the file (`stride`):

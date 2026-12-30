@@ -135,6 +135,18 @@ fn a_refused_database_says_why_and_is_logged_once() {
     assert!(row(&later).contains("newerFormat"));
     assert_eq!(logged(&later), [newer; 2]);
 
+    // The same files back in place, whose database was still open, end a
+    // refusal too.
+    let (lid, aside) = (busy.with_extension("2lid"), folder.join("aside"));
+    let before = logged(&busy).len();
+    for times in 1..=2 {
+        std::fs::rename(&lid, &aside).unwrap();
+        assert_eq!(member(&row(&busy), "state"), r#""unreadable""#);
+        assert_eq!(logged(&busy).len(), before + times);
+        std::fs::rename(&aside, &lid).unwrap();
+        assert_eq!(member(&row(&busy), "state"), r#""ready""#);
+    }
+
     let log = std::fs::read_to_string(data.join(log::FILE_NAME)).unwrap();
     for private in ["Jane Doe", "Private"] {
         assert!(!log.contains(private), "{private} in {log}");

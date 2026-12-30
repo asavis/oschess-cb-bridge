@@ -121,12 +121,12 @@ impl Database {
         let moves = DbFile::open(with(".cbg"))?;
         let annotations = DbFile::open_optional(with(".cba"))?;
         let annotations_len = annotations.as_ref().map(DbFile::size).transpose()?;
-        let odd = |header: &[u8], what| KNOWN.odd(format_version, header, what);
+        let beyond = |what| KNOWN.beyond(format_version, what);
         let wide = match needs_wide(moves.size()?, annotations_len) {
-            true => Some(wide::Wide::open(with(".cbj"), &odd)?),
+            true => Some(wide::Wide::open(with(".cbj"), &beyond)?),
             false => None,
         };
-        let entities = Entities::open(with, page, &odd)?;
+        let entities = Entities::open(with, page, &beyond)?;
         Ok(Database { stem, headers, moves, annotations, wide, entities, format_version, page })
     }
 

@@ -12,7 +12,7 @@ use crate::bytes::Fields;
 use crate::codepage::{CodePage, Evidence};
 use crate::file::DbFile;
 use crate::game::{Date, Player, Tournament};
-use crate::recordfile::Odd;
+use crate::recordfile::Beyond;
 use crate::{Error, Result};
 
 /// Bytes of an entity file's header, before 0 or 4 more.
@@ -79,29 +79,37 @@ struct EntityFile {
 
 impl EntityFile {
     /// Opens `path`, whose records must carry at least `min_data` bytes of
-    /// data; `odd` is the error of a header not laid out as known.
-    fn open(path: PathBuf, min_data: usize, odd: Odd) -> Result<Self> {
+    /// data; `beyond` is the error of a header that states more than is known.
+    fn open(path: PathBuf, min_data: usize, beyond: Beyond) -> Result<Self> {
         // The extension alone: the file's name is the database's, which the
         // bridge's log must not carry.
         let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let named = |what: String| format!(".{ext}: {what}");
+        let bad = |what: String| Error::Format(named(what));
         let file = DbFile::open(path)?;
         let len = file.size()?;
         if len < HEADER as u64 {
-            return Err(Error::Format(format!(".{ext}: {len}-byte file is shorter than its header")));
+            return Err(bad(format!("{len}-byte file is shorter than its header")));
         }
         let mut h = [0u8; HEADER];
         file.read_into(0, &mut h)?;
-        let odd = |what: String| odd(&h, format!(".{ext}: {what}"));
         if h.le_i32::<0x08>() != MAGIC {
-            return Err(odd("bad magic".into()));
+            return Err(bad("bad magic".into()));
         }
-        let data = h.le_i32::<0x0c>();
-        if !(min_data as i32..=MAX_DATA).contains(&data) {
-            return Err(odd(format!("record data size {data}")));
+        let (data, extra) = (h.le_i32::<0x0c>(), h.le_i32::<0x18>());
+        // More than is known, in a header that the file holds whole.
+        let whole = u64::try_from(extra).is_ok_and(|extra| HEADER as u64 + extra <= len);
+        let more = |what: String| if whole { beyond(named(what)) } else { bad(what) };
+        if data < min_data as i32 {
+            return Err(bad(format!("record data size {data}")));
         }
-        let extra = h.le_i32::<0x18>();
-        if extra != 0 && extra != 4 {
-            return Err(odd(format!("{extra} extra header bytes")));
+        if data > MAX_DATA {
+            return Err(more(format!("record data size {data}")));
+        }
+        match extra {
+            0 | 4 => {}
+            5.. => return Err(more(format!("{extra} extra header bytes"))),
+            _ => return Err(bad(format!("{extra} extra header bytes"))),
         }
         let header = (HEADER + extra as usize) as u64;
         let record = (LINKS + data as usize) as u64;
@@ -175,12 +183,12 @@ impl Entities {
     /// words, the first [`SAMPLE`] bytes of each file give the page the
     /// database's names show, for a text whose own words show none (`3.7а`,
     /// `и т.д.`); the computer's page where they show none either.
-    /// `odd` is as for `EntityFile::open`.
-    pub(super) fn open(with: impl Fn(&str) -> PathBuf, page: CodePage, odd: Odd) -> Result<Self> {
-        let players = EntityFile::open(with(".cbp"), PLAYER_DATA, odd)?;
-        let tournaments = EntityFile::open(with(".cbt"), TOURNAMENT_DATA, odd)?;
-        let annotators = EntityFile::open(with(".cbc"), ANNOTATOR_DATA, odd)?;
-        let sources = EntityFile::open(with(".cbs"), SOURCE_DATA, odd)?;
+    /// `beyond` is as for `EntityFile::open`.
+    pub(super) fn open(with: impl Fn(&str) -> PathBuf, page: CodePage, beyond: Beyond) -> Result<Self> {
+        let players = EntityFile::open(with(".cbp"), PLAYER_DATA, beyond)?;
+        let tournaments = EntityFile::open(with(".cbt"), TOURNAMENT_DATA, beyond)?;
+        let annotators = EntityFile::open(with(".cbc"), ANNOTATOR_DATA, beyond)?;
+        let sources = EntityFile::open(with(".cbs"), SOURCE_DATA, beyond)?;
         let mut fallback = page;
         if detects(page) {
             let mut e = Evidence::default();

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use crate::bytes::Fields;
 use crate::file::DbFile;
-use crate::recordfile::Odd;
+use crate::recordfile::Beyond;
 use crate::{Error, Result};
 
 const HEADER: usize = 32;
@@ -24,8 +24,9 @@ pub(super) struct Wide {
 }
 
 impl Wide {
-    /// Opens `.cbj`; `odd` is the error of a header not laid out as known.
-    pub(super) fn open(path: PathBuf, odd: Odd) -> Result<Self> {
+    /// Opens `.cbj`; `beyond` is the error of a header that states more than
+    /// is known.
+    pub(super) fn open(path: PathBuf, beyond: Beyond) -> Result<Self> {
         let needed = |what: &str| format!(".cbj: {what}; a .cbg or .cba over 4 GiB needs its offsets");
         let bad = |what: &str| Error::Format(needed(what));
         let file = match DbFile::open(path) {
@@ -39,8 +40,11 @@ impl Wide {
         let mut h = [0u8; HEADER];
         file.read_into(0, &mut h)?;
         let (record, count) = (h.le_i32::<4>(), h.le_i32::<8>());
-        if i64::from(record) < MIN_RECORD as i64 || record > 4096 {
-            return Err(odd(&h, needed(&format!("record size {record} holds no 64-bit offsets"))));
+        if i64::from(record) < MIN_RECORD as i64 {
+            return Err(bad(&format!("record size {record} holds no 64-bit offsets")));
+        }
+        if record > 4096 {
+            return Err(beyond(needed(&format!("record size {record}"))));
         }
         Ok(Wide { file, record: record as u64, count: count.max(0) as u32 })
     }

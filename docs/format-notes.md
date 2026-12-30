@@ -54,10 +54,11 @@ known length is read, as version 6 would have been without the 16 bytes. When
 it cannot open a database, a version over 6, or records longer than 208 bytes,
 make it a newer format rather than a damaged one, if the file is made up of
 whole records of the length it states and that is over 192 bytes (#418). Where
-the header file is read and another file's header is not laid out as known, a
-version over 6 does the same, but not for a file that is missing, cut short or
-blank there. This is an inference: a damaged byte of the length can look like
-it. The classic reader does the same over version 5 and 46 bytes.
+the header file is read and another file's header states more than the reader
+takes, as version 6 added types of entity, a version over 6 does the same; a
+header that states less than known, or more than its file holds, is damage.
+This is an inference: a damaged byte of the length can look like it. The
+classic reader does the same over version 5 and 46 bytes.
 
 `.2cbg` and `.2cba` records are framed as before, and `.2lid` holds two more
 types of entity after the game tags, which the reader passes over. The strings

@@ -349,30 +349,40 @@ fn a_later_format_is_told_apart_from_damage() {
     assert!(matches!(error(&later), Error::Io(..)));
 
     // A later version whose records have a known length is read. A `.2lid`
-    // header laid out in another way is the version's too, but not one cut
-    // short, blank or missing.
+    // header that states more than known is the version's too; one that states
+    // less, or that the file does not hold whole, is damaged.
+    let lid = |size: i32, types: i32, container: i32, count: i64, len: usize| {
+        let mut b = [size.to_be_bytes(), types.to_be_bytes(), container.to_be_bytes()].concat();
+        b.extend(count.to_be_bytes());
+        b.resize(len, 0);
+        b
+    };
     for (version, more) in [(7, 16), (7, 0), (6, 16)] {
         let f = builder(20, 0).format(version, &vec![0; more]).write(&format!("version-{version}-{more}"));
         let db = Database::open(f.base()).unwrap();
         assert_eq!((db.record_count(), db.format_version()), (20, version));
         let path = f.dir().join("db.2lid");
-        let lid = std::fs::read(&path).unwrap();
-        let mut types = lid.clone();
-        types[4..8].copy_from_slice(&40i32.to_be_bytes());
-        std::fs::write(&path, &types).unwrap();
-        match version {
-            7 => newer(&f, ".2lid header: 40 entity types, in format version 7"),
-            _ => damaged(&f),
-        }
-        let header = i32::from_be_bytes(*lid.first_chunk().unwrap()) as usize;
-        for cut in [0, 7, 8, header - 1] {
-            for bytes in [&lid, &types] {
-                std::fs::write(&path, &bytes[..cut]).unwrap();
-                damaged(&f);
+        for (bytes, what) in [
+            (lid(808, 40, 1, 1, 808), "size 808 for 40 types"),
+            (lid(70_000, 1, 1, 1, 70_000), "size 70000 for 1 types"),
+            (lid(28, 1, 1 << 21, 1, 28), "type 0 container size 2097152"),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            match version {
+                7 => newer(&f, &format!(".2lid header: {what}, in format version 7")),
+                _ => damaged(&f),
             }
+            std::fs::write(&path, &bytes[..27]).unwrap();
+            damaged(&f);
         }
-        std::fs::write(&path, vec![0; lid.len()]).unwrap();
-        damaged(&f);
+        let mut broken = vec![lid(-1, 1, 1, 1, 28), lid(28, 1, -1, 1, 28), lid(28, 1, 1, -1, 28), vec![0; 184]];
+        broken.extend([-1, 0, 2, 40, i32::MAX].map(|types| lid(28, types, 1, 1, 28)));
+        broken.extend((0..8).flat_map(|size| [-1, 0, 1, 40].map(|types| lid(size, types, 1, 1, 8))));
+        broken.extend([0, 7, 8, 27].map(|len| lid(28, 1, 1, 1, len)));
+        for bytes in broken {
+            std::fs::write(&path, bytes).unwrap();
+            damaged(&f);
+        }
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(error(&f), Error::Io(..)));
     }

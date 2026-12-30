@@ -211,25 +211,46 @@ fn damaged_files_are_refused() {
     cbh[4] = 47;
     with(".cbh", cbh, &refused);
     // Whole records longer than the known ones, or a later version beside an
-    // entity file not known, are a newer format rather than damage (#418).
+    // entity file whose header states more than known, are a newer format
+    // rather than damage (#418).
     let newer = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Newer(_))));
+    let damaged = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Format(_))));
     let mut cbh = original(".cbh");
     cbh[4] = 48;
     cbh.resize(cbh.len().next_multiple_of(48), 0);
     with(".cbh", cbh, &newer);
     let mut cbp = original(".cbp");
     cbp[8] ^= 1;
+    // An entity file of `len` bytes with records of `data` bytes and `extra`
+    // more in its header.
+    let entity = |data: i32, extra: i32, len: usize| {
+        let mut b = original(".cbp")[..28].to_vec();
+        b[0x0c..0x10].copy_from_slice(&data.to_le_bytes());
+        b[0x18..0x1c].copy_from_slice(&extra.to_le_bytes());
+        b.resize(len.max(28), 0);
+        b[..len].to_vec()
+    };
     let known = original(".cbh");
     let mut later = known.clone();
     later[5] = 6;
-    std::fs::write(path(".cbh"), &later).unwrap();
-    with(".cbp", cbp.clone(), &newer);
-    // A file cut short or blank is damage in a later version too, and so is a
-    // record length too short for the header.
-    let damaged = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Format(_))));
-    with(".cbp", Vec::new(), &damaged);
-    with(".cbp", cbp[..27].to_vec(), &damaged);
-    with(".cbp", vec![0; cbp.len()], &damaged);
+    for (cbh, more) in [(&known, &damaged as &dyn Fn(_)), (&later, &newer)] {
+        std::fs::write(path(".cbh"), cbh).unwrap();
+        for (data, extra, header) in [(70_000, 4, 32), (70_000, 0, 28), (100, 8, 36)] {
+            with(".cbp", entity(data, extra, header), more);
+            with(".cbp", entity(data, extra, header - 1), &damaged);
+        }
+        for len in 28..=32 {
+            with(".cbp", entity(0, 4, len), &damaged);
+        }
+        for (data, extra) in [(-1, 4), (100, -1), (100, 3), (100, i32::MAX)] {
+            with(".cbp", entity(data, extra, 40), &damaged);
+        }
+        for bytes in [Vec::new(), cbp[..27].to_vec(), vec![0; 40], cbp.clone()] {
+            with(".cbp", bytes, &damaged);
+        }
+        with(".cbp", entity(100, 4, 32), &|r| assert!(r.is_ok()));
+    }
+    // So is a record length too short for the header.
     for size in [0, 1, 2, 23] {
         let mut short = later[..46].to_vec();
         short[4] = size;
@@ -341,8 +362,16 @@ fn a_move_file_over_4_gib_is_read_through_cbj() {
     // A record too short for the offsets refuses the database.
     let mut short = cbj(far);
     short[4..8].copy_from_slice(&20i32.to_le_bytes());
-    std::fs::write(path(".cbj"), short).unwrap();
+    std::fs::write(path(".cbj"), &short).unwrap();
     assert!(Database::open(f.base()).is_err());
+    // In a later version it is damage still, and one longer than known is not.
+    let mut cbh = std::fs::read(path(".cbh")).unwrap();
+    cbh[5] = 12;
+    std::fs::write(path(".cbh"), cbh).unwrap();
+    assert!(matches!(Database::open(f.base()), Err(Error::Format(_))));
+    short[4..8].copy_from_slice(&5000i32.to_le_bytes());
+    std::fs::write(path(".cbj"), short).unwrap();
+    assert!(matches!(Database::open(f.base()), Err(Error::Newer(_))));
 }
 
 /// A tournament's type byte, at 0x4a of its `.cbt` record (#268), keeps its

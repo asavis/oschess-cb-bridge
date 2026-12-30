@@ -314,6 +314,8 @@ impl Entry {
             _ => generation,
         };
         if let Some(open) = slot.as_ref().filter(|o| o.generation == generation) {
+            // Its files may be back as they were, after a look that refused them.
+            *lock(&self.held.refused) = None;
             return Ok(open.clone());
         }
         let db = match self.format {
