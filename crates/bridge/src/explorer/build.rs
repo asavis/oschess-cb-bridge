@@ -200,6 +200,7 @@ pub(super) fn from_bad(path: &Path, e: Bad) -> SearchError {
         Bad::Io(e) => io(path, e),
         Bad::Corrupt(what) => SearchError::Bug(what),
         Bad::Busy => SearchError::Busy,
+        Bad::WorkersBusy => SearchError::WorkersBusy,
     }
 }
 

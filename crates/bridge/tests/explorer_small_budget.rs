@@ -11,12 +11,15 @@ use std::time::Instant;
 use bridge::catalog::Catalog;
 use bridge::explorer::file::Bad;
 use bridge::explorer::format::structure;
+use bridge::explorer::positions::Games;
 use bridge::explorer::runs::{Limits, MEMORY_WAIT, Progress};
 use bridge::explorer::{self, Loaded, Lookup, rendered};
 use bridge::foreground;
-use bridge::search::memory::{Cancel, Hold, budget, held};
+use bridge::search::memory::{Cancel, Hold, budget, evict_all, held};
+use bridge::search::query::Sort;
 use bridge::search::workers::{self, WAIT, threads};
-use cbformat::fixture::{Builder, TempDb, quiet, words};
+use bridge::search::{self, Indexes, Members, Position, SearchError, Selection};
+use cbformat::fixture::{Builder, TempDb, lid_with, quiet, strings, words};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::v2::Database;
 use cbformat::view::Base;
@@ -239,10 +242,123 @@ fn a_kept_index_without_memory_is_busy_not_built() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What is kept of a search, its set and the names it read, takes no room that
+/// a list in a position needs (#422): in as little memory as each list is
+/// answered in without them, the date order kept, it is answered the same with
+/// them, and the order stays. The games hold the position's structure beyond
+/// the tree's plies, so that a list reads their block of the deep section, for
+/// a position that a scan finds, for one that a single game reaches and for
+/// one that none does.
+#[test]
+fn a_kept_set_takes_no_room_from_a_position() {
+    if !in_child("a_kept_set_takes_no_room_from_a_position") {
+        return;
+    }
+    const GAMES: u32 = 1_000;
+    const Q: &str = "whiteelo:2501";
+    let mut b = Builder::new();
+    let mut line = |ucis: &str| {
+        let mut stream = vec![MOVES];
+        stream.extend(words(&mut Board::startpos(), ucis));
+        stream.push(END_OF_LINE);
+        b.moves(1, &stream)
+    };
+    let hops = line(&format!("e2e4{}", " g8f6 g1f3 f6g8 f3g1".repeat(6)));
+    let rare = line("e2e4 g8f6 b1c3");
+    for n in 1..=GAMES {
+        let game = b.game(if n == 500 { rare } else { hops });
+        game[0x60..0x62].copy_from_slice(&(if n == 500 { 2501i16 } else { 2000 }).to_le_bytes());
+    }
+    b.lid(lid_with(32, 100, &[(0, 1, strings(&["Solo", "Ann"]))]));
+    let f = b.write("small-budget-kept-set");
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let dir = std::env::temp_dir().join(format!("bridge-small-budget-kept-set-{}", std::process::id()));
+    let loaded = explorer::prepare(&db, 1, &dir, "db", &Progress::default()).unwrap();
+    let idx = Indexes::shared();
+    let date = Sort::parse("date");
+    // What a list answers with `free` bytes beside the date order, some of
+    // them held by what the search `kept` keeps: its games, and how many the
+    // position has. `None` also when the order did not stay, which a pass over
+    // every record would build again.
+    let list = |fen: &str, q: Option<&str>, kept: Option<&str>, free: usize| {
+        evict_all();
+        drop(search::select(&db, &idx, None, None, date).unwrap());
+        let taken = budget() - held() - free;
+        if let Some(kept) = kept {
+            assert_eq!(search::matching(&db, &idx, kept).unwrap().unwrap().count(), u64::from(kept == Q));
+        }
+        let _taken = Hold::reserve_quietly(taken).unwrap();
+        let (board, before) = (Board::from_fen(fen).unwrap(), idx.scanned());
+        let position = Games { loaded: &loaded, board: &board };
+        let (found, _, games) = search::select_position(&db, &idx, q, None, date, &position).ok()?;
+        let Selection::Numbers(numbers) = found else { panic!("a position selects numbers") };
+        let stayed = idx.scanned() - before <= u64::from(GAMES) * u64::from(q.is_some());
+        stayed.then(|| (numbers.to_vec(), games))
+    };
+    for (fen, all, among) in [
+        ("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", u64::from(GAMES), 1),
+        ("rnbqkb1r/pppppppp/5n2/8/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 0 1", 1, 1),
+        ("rnbqkb1r/pppppppp/5n2/8/4P3/N7/PPPP1PPP/R1BQKBNR b KQkq - 0 1", 0, 0),
+    ] {
+        for (q, found) in [(None, all as usize), (Some(Q), among)] {
+            let (mut least, mut enough) = (0, 4 << 20);
+            while enough - least > 1 {
+                let free = usize::midpoint(least, enough);
+                match list(fen, q, None, free) {
+                    Some(_) => enough = free,
+                    None => least = free,
+                }
+            }
+            let without = list(fen, q, None, enough).unwrap();
+            assert_eq!((without.0.len(), without.1), (found, all), "{fen} {q:?}");
+            assert!(enough > GAMES as usize / 8, "{fen} {q:?}: {enough} bytes");
+            for (kept, more) in [Q, "white:Solo"].into_iter().flat_map(|q| [0, 1, 64, 128, 192].map(|more| (q, more))) {
+                let found = list(fen, q, Some(kept), enough + more);
+                assert_eq!(found.as_ref(), Some(&without), "{fen} {q:?} after {kept}, in {enough} bytes and {more}");
+            }
+        }
+    }
+    // The room that a position says finding its games takes, all of them or
+    // those of a search, is enough for either.
+    let set = Members::bytes(GAMES as usize + 1);
+    for fen in [
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        "rnbqkb1r/pppppppp/5n2/8/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 0 1",
+    ] {
+        evict_all();
+        drop(search::select(&db, &idx, None, None, date).unwrap());
+        let kept = search::matching(&db, &idx, Q).unwrap().unwrap();
+        let board = Board::from_fen(fen).unwrap();
+        let position = Games { loaded: &loaded, board: &board };
+        let taken = Hold::reserve_quietly(budget() - held() - position.room() - set).unwrap();
+        let before = idx.scanned();
+        position.among(&kept, &Cancel::never()).unwrap();
+        position.games(&Cancel::never()).unwrap();
+        drop(search::select(&db, &idx, None, None, date).unwrap());
+        assert_eq!(idx.scanned(), before, "{fen}: the order stays");
+        drop(taken);
+    }
+
+    // An order is not given up for a deep block that has no room.
+    evict_all();
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    let taken = Hold::reserve_quietly(budget() - held() - 64).unwrap();
+    let before = idx.scanned();
+    let mut board = Board::startpos();
+    words(&mut board, "e2e4");
+    assert!(matches!(explorer::deep_stats(&loaded, &board, &Cancel::never()), Err(Bad::Busy)));
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    assert_eq!(idx.scanned(), before, "the order stays");
+    drop(taken);
+    drop(loaded);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Replays keep within the workers' limit (#146): with the one worker taken,
 /// a bucket small enough for the calling thread to replay waits for it as a
-/// bucket of the workers does, and both are answered busy once the wait is
-/// over; a superseded one at once. One that sees the worker come free
+/// bucket of the workers does, and so do the games of a search, and all are
+/// answered that no worker came free once the wait is over, which is no want
+/// of memory; a superseded one at once. One that sees the worker come free
 /// answers.
 #[test]
 fn a_replay_on_the_calling_thread_waits_for_a_worker() {
@@ -299,9 +415,16 @@ fn a_replay_on_the_calling_thread_waits_for_a_worker() {
         });
         until("the search took the worker", WAIT_LIMIT, || workers::taken() > 0);
         let (a, b) = (s.spawn(|| waited(&inline)), s.spawn(|| waited(&pooled)));
+        let selected = s.spawn(|| {
+            let (start, selected) = (Board::startpos(), Members::new(311).unwrap());
+            assert!(selected.insert(7));
+            Games { loaded: &idx, board: &start }.among(&selected, &Cancel::never()).map(|_| ())
+        });
         for (what, (answer, took)) in [("inline", a.join().unwrap()), ("pooled", b.join().unwrap())] {
-            assert!(matches!(answer, Err(Bad::Busy)) && took >= WAIT, "{what}: {answer:?} after {took:?}");
+            assert!(matches!(answer, Err(Bad::WorkersBusy)) && took >= WAIT, "{what}: {answer:?} after {took:?}");
         }
+        let selected = selected.join().unwrap();
+        assert!(matches!(selected, Err(SearchError::WorkersBusy)), "{selected:?}");
         let latest = Arc::new(AtomicU64::new(0));
         let old = Cancel::newest(&latest);
         let _newer = Cancel::newest(&latest);

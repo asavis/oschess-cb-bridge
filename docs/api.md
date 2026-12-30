@@ -230,19 +230,22 @@ snapshot to coordinate with. The bridge therefore promises:
 Name tables, sort orders, search results and suggestion counts are kept in
 memory within one budget, 1 GiB by default (`OSCHESS_BRIDGE_SEARCH_MIB` sets
 another, 16 to 65,536). Every structure reserves its bytes before it is
-allocated. When a new one does not fit, what other searches retained is
-dropped first and rebuilt when it is next needed; when it still does not fit,
-the request is answered `503 busy`. A structure larger than the whole budget
-is refused at once with `422 database_too_large`: a sort order needs 12 bytes
-per record while it is built and 4 bytes after, so the default budget sorts
+allocated. When a new one does not fit, what other searches retained is dropped
+and rebuilt when it is next needed: the sets of records first, then names and
+results, and the sort orders with the rest last. When it still does not fit,
+the request is answered `503 busy`. A structure larger than the whole budget is
+refused at once with `422 database_too_large`: a sort order needs 12 bytes per
+record while it is built and 4 bytes after, so the default budget sorts
 databases of up to about 89 million records. A Mega Database of 12 million
 records needs about 330 MB with three sort orders and the suggestion counts.
-The position index's move stream is not in the budget: it is mapped
-read-only, and its pages are the operating system's file cache, which drops
-them when memory is short and reads them again when they are needed. The games
-of a position that a list is narrowed to (`fen`) are in the budget: one bit
-per record while they are found, and 4 bytes a game in the list kept for
-paging.
+The position index's move stream is not in the budget: it is mapped read-only,
+and its pages are the operating system's file cache, which drops them when
+memory is short and reads them again when they are needed. The games of a
+position that a list is narrowed to (`fen`) are in the budget: one bit per
+record while they are found, and 4 bytes a game in the list kept for paging. So
+are the sets kept of the records that a `q` beside a position selects: one bit
+per record, for the latest four searches. They only save time, and are the
+first to go where an answer or an index needs their room.
 
 Passes over a database run on workers shared by all requests: the machine's
 cores, at most 16, or `OSCHESS_BRIDGE_THREADS`. A search takes the workers that
@@ -678,6 +681,31 @@ the index also checks those first plies against their CRCs, once: some 8 ms
 more for 12 million generated games on 16 threads. The result is kept with the
 latest searches, so the next windows of the same position, sort and `q` are
 read from it, in about 2 ms.
+
+With `q`, a list uses the set of the records it selects where one is kept, and
+then needs no pass over the database's headers to evaluate `q` (#422). A sort
+order not built yet still takes a pass, and the rows of the answer are read as
+ever. The explorer keeps a set for each of the latest searches. A list makes
+one only for a `q` with a single value in each term that selects few games, one
+player's for example, and only in a position that more than twelve games reach
+within its first 20 plies. A sample of 256 records tells whether they are few.
+It is kept with the copy of the headers that the bridge makes for a database of
+65,536 records or more: without that copy, or without room in the search memory
+beside what is kept, a list makes no set.
+
+While the set holds at most one record in 32, the first 20 plies are not
+replayed for every game that can reach such a position: only the selected games
+are, from their start until they reach it. The games that may first reach it
+beyond ply 20 are still replayed, for `position.games`.
+
+Without a set, the position's games are found as they are without `q`, and
+tested against it by a pass that reads only the blocks of 16,384 headers that
+hold some of them. What `q` itself needs, such as the names it is matched
+against, is read first and kept while the search memory has room: for the
+events of a classic database that takes a pass over all of its headers.
+
+On 4,000,000 generated games, a first window of a player's games in a position
+took 0.3-2.4 ms with the set kept, and 3.4-13 ms before.
 
 #### Games of a fragment
 
@@ -1149,6 +1177,11 @@ With `q` the answer also acknowledges the search (#268):
     answer starts once the index is ready, and every header record until it
     is built. The position's games among them are replayed from the index's
     move stream to their first visit, on at most half of the search workers.
+    When `q` selects at most one record in 32, one player's games for example,
+    a position of more than twelve games within the tree's plies is not looked
+    for in every game first: each selected game is replayed, and those that
+    reach it count (#422). `filter.games` still counts every game, those that
+    first reach the position beyond the tree's plies by a replay.
     The latest 64 narrowed answers are kept, within the search memory, so a
     position asked for again with the same `q`, as when a user steps back
     through a game, is answered without a replay.

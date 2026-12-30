@@ -36,6 +36,13 @@
 //! reaching it at its first ply, and replays the set-up ones alone, instead
 //! of reading every slot.
 //!
+//! Narrowed by a search that selects few of the database's games, one player's
+//! for example, the position's games are found the other way round (#422):
+//! each selected game is replayed until it reaches the position, in place of
+//! the scan ([`few`]). How many games the position has before the search is
+//! then the count the explorer gives, which replays the games that may reach
+//! it beyond the tree's plies.
+//!
 //! [`Departures::allows`]: super::stream::Departures::allows
 
 use chesscore::Board;
@@ -45,7 +52,7 @@ use crate::search::workers;
 use crate::search::{Members, Position, SearchError};
 
 use super::Loaded;
-use super::answer::{Keep, replay_with};
+use super::answer::{Keep, replay_room, replay_with, stats, walk};
 use super::file::Bad;
 use super::follow::{Keys, standard_keys};
 use super::format::{MAX_PLY, Stats, TOP_GAMES};
@@ -65,12 +72,76 @@ impl Position for Games<'_> {
     fn games(&self, cancel: &Cancel) -> Result<Members, SearchError> {
         games(self.loaded, self.board, cancel)
     }
+
+    fn scans(&self) -> Result<bool, SearchError> {
+        scans(self.loaded, self.board)
+    }
+
+    fn room(&self) -> usize {
+        replay_room(self.loaded, self.board)
+    }
+
+    fn among(&self, selected: &Members, cancel: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {
+        let Some(games) = few(self.loaded, self.board, selected, cancel)? else { return Ok(None) };
+        let members = Members::new(self.loaded.records() as usize + 1)?;
+        let found = walk(self.loaded, self.board, None, selected, cancel, &Listed(&members))
+            .map_err(|e| stopped(e, cancel))?
+            .into_iter()
+            .sum::<u64>();
+        match found <= games {
+            true => Ok(Some((members, games))),
+            false => Err(SearchError::IndexDamaged),
+        }
+    }
+}
+
+/// Whether finding the games of `board` in the index `loaded` scans every game
+/// ([`scan`]): more reach it within the tree's plies than the tree names.
+fn scans(loaded: &Loaded, board: &Board) -> Result<bool, SearchError> {
+    let tree = loaded.lookup(board.hash()).map_err(damaged)?;
+    Ok(tree.is_some_and(|tree| tree.counts.games > TOP_GAMES as u64))
+}
+
+/// Records of the stream a scan passes in the time that one game takes to be
+/// replayed to a position, at least.
+const SCANNED_A_REPLAY: u64 = 32;
+
+/// How many games of the index `loaded` reach `board`, when `selected` holds
+/// so few that replaying each of them is less work than finding the games of
+/// the position (#422): the position's games within the tree's plies are then
+/// found by a scan of every game ([`scans`]). `None` when it holds more, and
+/// when finding them needs no scan. Counting them still replays the games that
+/// may reach the position beyond those plies, selected or not, as the
+/// explorer does. `Superseded` once `cancel` is.
+pub(super) fn few(
+    loaded: &Loaded,
+    board: &Board,
+    selected: &Members,
+    cancel: &Cancel,
+) -> Result<Option<u64>, SearchError> {
+    // A set kept and a position the tree answers alone look at nothing else.
+    if cancel.is_cancelled() {
+        return Err(SearchError::Superseded);
+    }
+    if selected.count().saturating_mul(SCANNED_A_REPLAY) > u64::from(loaded.records()) || !scans(loaded, board)? {
+        return Ok(None);
+    }
+    let stats = stats(loaded, board, cancel).map_err(|e| stopped(e, cancel))?;
+    Ok(stats.map(|s| s.counts.games))
+}
+
+/// [`damaged`] of a read that `cancel` may have stopped, which is `Busy` too.
+fn stopped(e: Bad, cancel: &Cancel) -> SearchError {
+    match e {
+        Bad::Busy | Bad::WorkersBusy if cancel.is_cancelled() => SearchError::Superseded,
+        e => damaged(e),
+    }
 }
 
 /// The games of `board` in the index `loaded`, found on the shared workers:
-/// `Superseded` once `cancel` is, `Busy` when the search memory or the
-/// workers have no room, and `IndexDamaged` when the index or its stream is
-/// found damaged, or what it finds does not add up.
+/// `Superseded` once `cancel` is, `Busy` when the search memory has no room,
+/// `WorkersBusy` when no worker comes free, and `IndexDamaged` when the index
+/// or its stream is found damaged, or what it finds does not add up.
 pub fn games(loaded: &Loaded, board: &Board, cancel: &Cancel) -> Result<Members, SearchError> {
     // A position the tree answers alone looks at nothing else later.
     if cancel.is_cancelled() {
@@ -87,10 +158,7 @@ pub fn games(loaded: &Loaded, board: &Board, cancel: &Cancel) -> Result<Members,
         None => Target::of(board),
     };
     let beyond = replay_with(loaded, board, &target, tree.is_some(), cancel, &Listed(&members))
-        .map_err(|e| match e {
-            Bad::Busy if cancel.is_cancelled() => SearchError::Superseded,
-            e => damaged(e),
-        })?
+        .map_err(|e| stopped(e, cancel))?
         .into_iter()
         .sum::<u64>();
     // A game reaches the position first within the tree's plies or beyond
@@ -107,6 +175,7 @@ pub fn games(loaded: &Loaded, board: &Board, cancel: &Cancel) -> Result<Members,
 fn damaged(e: Bad) -> SearchError {
     match e {
         Bad::Busy => SearchError::Busy,
+        Bad::WorkersBusy => SearchError::WorkersBusy,
         Bad::Io(_) | Bad::Corrupt(_) => SearchError::IndexDamaged,
     }
 }

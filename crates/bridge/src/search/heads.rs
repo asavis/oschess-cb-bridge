@@ -3,9 +3,10 @@
 //! over it reads 36 bytes a record instead of the record: 430 MB for the Mega
 //! Database instead of 2.2 GB.
 //!
-//! Layout: a 64-byte header, the rows in record order, then one CRC-32 per
-//! block of [`BLOCK_ROWS`] rows. The header holds the generation it was built
-//! for, the record count, the table's CRC and its own. A file of another
+//! Layout: a 64-byte header, the rows in record order, then a table: one
+//! CRC-32 per block of [`BLOCK_ROWS`] rows and a second copy of the rows
+//! [`sampled`]. The header holds the generation it was built for, the record
+//! count, the table's CRC and its own. A file of another
 //! generation, or one that does not read back whole, is never used; a block
 //! that fails its CRC is read from the database instead, and the file is
 //! dropped and built again.
@@ -27,8 +28,8 @@ use crate::sync::lock;
 
 const MAGIC: [u8; 8] = *b"OSCBHDS\0";
 /// 2 since a row keeps a PGN game's time control (#268), 3 since it keeps an
-/// analysis's date and moves (#349).
-const VERSION: u32 = 3;
+/// analysis's date and moves (#349), 4 since the table holds a sample (#422).
+const VERSION: u32 = 4;
 const HEADER: usize = 64;
 /// Rows a block holds and one CRC covers: one worker's batch in a pass.
 pub const BLOCK_ROWS: u32 = super::scan::CHUNK;
@@ -49,6 +50,24 @@ pub struct Heads {
     crcs: Vec<u32>,
     /// A block failed its CRC: passes read the database's own records again.
     broken: AtomicBool,
+    /// The rows of the records [`sampled`].
+    sample: Vec<u8>,
+}
+
+/// Records sampled to tell how many a search selects.
+const SAMPLE: u32 = 256;
+
+/// The numbers of the records sampled of a database of `records`: one from
+/// each of [`SAMPLE`] ranges, at a place that follows no pattern, as every
+/// other or every tenth record may be of a kind.
+pub fn sampled(records: u32) -> impl Iterator<Item = u32> {
+    let count = u64::from(records.min(SAMPLE));
+    (0..count).map(move |i| {
+        let start = |i: u64| i * u64::from(records) / count;
+        let mixed = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let place = (mixed ^ (mixed >> 32)) % (start(i + 1) - start(i));
+        (start(i) + place + 1) as u32
+    })
 }
 
 impl Heads {
@@ -69,10 +88,10 @@ impl Heads {
         }
         let blocks = records.div_ceil(BLOCK_ROWS) as usize;
         let table_at = HEADER as u64 + u64::from(records) * ROW as u64;
-        if file.size().ok()? != table_at + blocks as u64 * 4 {
+        let mut table = vec![0u8; blocks * 4 + sampled(records).count() * ROW];
+        if file.size().ok()? != table_at + table.len() as u64 {
             return None;
         }
-        let mut table = vec![0u8; blocks * 4];
         file.read_into(table_at, &mut table).ok()?;
         if crc32(&table) != u32_at(&h, 32) {
             return None;
@@ -82,6 +101,7 @@ impl Heads {
             path: path.to_path_buf(),
             generation,
             records,
+            sample: table.split_off(blocks * 4),
             crcs: table.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(),
             broken: AtomicBool::new(false),
         })
@@ -94,6 +114,11 @@ impl Heads {
     /// Whether passes read this file: no block has failed its CRC.
     pub fn usable(&self) -> bool {
         !self.broken.load(Ordering::Relaxed)
+    }
+
+    /// The records [`sampled`].
+    pub fn sample(&self) -> impl Iterator<Item = Slim> + '_ {
+        sampled(self.records).zip(self.sample.chunks(ROW)).map(|(n, row)| Slim::new(n, row))
     }
 
     /// The rows of block `block` into `buf`, their count; `None` when the
@@ -157,6 +182,15 @@ pub fn build_base(
     crate::store::with_store!(db, s => build(s, generation, path, still))
 }
 
+/// The blocks of `records` records: the first record of each and how many it
+/// has.
+fn blocks(records: u32) -> impl Iterator<Item = (u32, usize)> {
+    (0..records.div_ceil(BLOCK_ROWS)).map(move |block| {
+        let before = block * BLOCK_ROWS;
+        (before + 1, (records - before).min(BLOCK_ROWS) as usize)
+    })
+}
+
 /// Writes the file; `false` when a record does not fit a row or the database
 /// changed meanwhile.
 fn write<S: Store>(
@@ -175,12 +209,12 @@ fn write<S: Store>(
     let mut buf = vec![0u8; BLOCK_ROWS as usize * S::HEAD_BYTES];
     let mut rows = vec![0u8; BLOCK_ROWS as usize * ROW];
     let mut crcs = Vec::with_capacity(records.div_ceil(BLOCK_ROWS) as usize * 4);
-    let mut first = 1u32;
-    while first <= records {
+    let mut sample = Vec::new();
+    let mut next = sampled(records).peekable();
+    for (first, want) in blocks(records) {
         if !still() {
             return Ok(false);
         }
-        let want = (records - first + 1).min(BLOCK_ROWS) as usize;
         let read =
             db.read_records(first, &mut buf[..want * S::HEAD_BYTES]).map_err(|e| crate::log::error(&e))? as usize;
         if read != want {
@@ -196,9 +230,12 @@ fn write<S: Store>(
         let block = &rows[..read * ROW];
         out.write_all(block).map_err(io)?;
         crcs.extend_from_slice(&crc32(block).to_le_bytes());
-        first += read as u32;
+        while let Some(n) = next.next_if(|&n| n - first < read as u32) {
+            sample.extend_from_slice(&block[(n - first) as usize * ROW..][..ROW]);
+        }
     }
-    out.write_all(&crcs).map_err(io)?;
+    let table = [crcs, sample].concat();
+    out.write_all(&table).map_err(io)?;
     let mut file = out.into_inner().map_err(|e| io(e.into_error()))?;
     let mut h = [0u8; HEADER];
     h[0..8].copy_from_slice(&MAGIC);
@@ -207,7 +244,7 @@ fn write<S: Store>(
     h[16..24].copy_from_slice(&generation.to_le_bytes());
     h[24..28].copy_from_slice(&records.to_le_bytes());
     h[28..32].copy_from_slice(&BLOCK_ROWS.to_le_bytes());
-    h[32..36].copy_from_slice(&crc32(&crcs).to_le_bytes());
+    h[32..36].copy_from_slice(&crc32(&table).to_le_bytes());
     let crc = crc32(&h[..60]);
     h[60..64].copy_from_slice(&crc.to_le_bytes());
     file.seek(SeekFrom::Start(0)).map_err(io)?;
@@ -506,6 +543,17 @@ mod tests {
         assert!(path(&dir, &id).exists() && !partial.exists());
         drop((open, entry, catalog));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The blocks hold every record once, up to the last number there is.
+    #[test]
+    fn the_blocks_hold_every_record() {
+        assert_eq!(blocks(0).count(), 0);
+        assert_eq!(blocks(1).collect::<Vec<_>>(), [(1, 1)]);
+        assert_eq!(blocks(BLOCK_ROWS).collect::<Vec<_>>(), [(1, BLOCK_ROWS as usize)]);
+        assert_eq!(blocks(BLOCK_ROWS + 1).last(), Some((BLOCK_ROWS + 1, 1)));
+        assert_eq!(blocks(u32::MAX).last(), Some((u32::MAX - BLOCK_ROWS + 2, BLOCK_ROWS as usize - 1)));
+        assert_eq!(blocks(u32::MAX).map(|(_, count)| count as u64).sum::<u64>(), u64::from(u32::MAX));
     }
 
     #[test]

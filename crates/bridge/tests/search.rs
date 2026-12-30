@@ -3,8 +3,11 @@
 //! cannot drift apart.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use bridge::search::{self, Indexes, SearchError, Selection, SuggestField};
+use bridge::search::heads::{self, BLOCK_ROWS, Built};
+use bridge::search::memory::Cancel;
+use bridge::search::{self, Indexes, Members, Position, SearchError, Selection, SuggestField};
 use cbformat::fixture::{Builder, TempDb, quiet};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::view::Base;
@@ -61,10 +64,19 @@ fn corpus_failures(db: &Base, idx: &Indexes) -> Vec<String> {
     let lines = block("corpus");
     assert!(lines.len() > 50, "the corpus was read");
     let mut failures = Vec::new();
+    let every: Vec<u32> = (1..=db.record_count()).collect();
     for line in lines {
         let (q, want) = line.rsplit_once("=>").unwrap();
         let (q, want) = (q.trim(), want.trim());
-        let got = match numbers(db, idx, q) {
+        let found = numbers(db, idx, q);
+        // A position's few games are read and tested one by one (#422), with
+        // the answers of a pass.
+        if let Ok(pass) = &found
+            && *pass != in_position(db, idx, q, &Found::of(&every)).0
+        {
+            failures.push(format!("{q:?}: other games in a position of every record than {pass:?}"));
+        }
+        let got = match found {
             Ok(v) if v.is_empty() => "none".to_string(),
             Ok(v) => v.iter().map(u32::to_string).collect::<Vec<_>>().join(" "),
             Err(qualifier) => format!("unsupported {qualifier}"),
@@ -121,6 +133,192 @@ fn a_search_set_is_found_once_and_kept_with_the_latest() {
     assert!(!std::sync::Arc::ptr_eq(&set, &after), "four later searches pushed it out");
     assert!(idx.scanned() > kept);
     assert_eq!(after.iter().collect::<Vec<_>>(), [7, 10]);
+}
+
+/// A position of the records `games`, found after `before` ran, by a scan of
+/// every game when `scans`.
+struct Found<'a> {
+    games: &'a [u32],
+    scans: bool,
+    before: &'a dyn Fn(),
+}
+
+impl<'a> Found<'a> {
+    fn of(games: &'a [u32]) -> Found<'a> {
+        Found { games, scans: false, before: &|| () }
+    }
+}
+
+impl Position for Found<'_> {
+    fn key(&self) -> u64 {
+        self.games.iter().map(|&n| u64::from(n)).sum()
+    }
+
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(self.scans)
+    }
+
+    fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+        (self.before)();
+        let members = Members::new(self.games.iter().max().map_or(0, |&n| n as usize + 1))?;
+        self.games.iter().for_each(|&n| assert!(members.insert(n)));
+        Ok(members)
+    }
+}
+
+/// A request superseded while its position's games are found, with nothing
+/// left to look at after, answers `Superseded` (#422): with a search whose set
+/// is kept, with another, with none, and for a position without games. Nothing
+/// is kept of it.
+#[test]
+fn a_request_superseded_as_it_ends_is_not_answered() {
+    let f = fixture("search-superseded-late", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    unbusy(|| search::matching(&db, &idx, "tc:blitz")).unwrap();
+    let newer = || drop(search::select(&db, &idx, Some(""), Some("tab"), None).unwrap());
+    for q in [Some("tc:blitz"), Some("tc:rapid"), None] {
+        for games in [&[3, 7, 10][..], &[]] {
+            let list = |before: &dyn Fn()| {
+                let position = Found { before, ..Found::of(games) };
+                unbusy(|| search::select_position(&db, &idx, q, Some("tab"), None, &position))
+            };
+            let superseded = list(&newer).map(|_| ());
+            assert!(matches!(superseded, Err(SearchError::Superseded)), "{q:?} {games:?}: {superseded:?}");
+            let asked = std::cell::Cell::new(false);
+            let (_, _, all) = list(&|| asked.set(true)).unwrap();
+            assert!(asked.get(), "{q:?} {games:?}: what the superseded one found was kept");
+            assert_eq!(all, games.len() as u64);
+        }
+    }
+}
+
+/// A list whose set is kept, and for which no worker came free as the games of
+/// the set were replayed, answers so: it does not wait for one again (#422).
+#[test]
+fn a_list_waits_for_a_worker_once() {
+    struct Waited;
+    impl Position for Waited {
+        fn key(&self) -> u64 {
+            1
+        }
+        fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+            panic!("another wait")
+        }
+        fn among(&self, _: &Members, _: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {
+            Err(SearchError::WorkersBusy)
+        }
+    }
+    let f = fixture("search-waits-once", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    unbusy(|| search::matching(&db, &idx, "tc:blitz")).unwrap();
+    let found = search::select_position(&db, &idx, Some("tc:blitz"), None, None, &Waited).map(|_| ());
+    assert!(matches!(found, Err(SearchError::WorkersBusy)), "{found:?}");
+}
+
+/// A sorted list with no room for its order beside what it found is found again
+/// once the order is built, and only then: not where the order was kept from
+/// the start, nor in number order, which needs none (#422).
+#[test]
+fn a_list_with_no_room_is_found_again_beside_its_order() {
+    struct Full {
+        key: u64,
+        asked: std::cell::Cell<u32>,
+    }
+    impl Position for Full {
+        fn key(&self) -> u64 {
+            self.key
+        }
+        fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+            self.asked.set(self.asked.get() + 1);
+            let members = Members::new(12)?;
+            assert!(members.insert(7));
+            if self.asked.get() == 1 { Err(SearchError::Busy) } else { Ok(members) }
+        }
+    }
+    let f = fixture("search-found-again", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    let date = search::query::Sort::parse("date");
+    for (key, sort, answered) in [(1, None, false), (2, date, true), (3, date, false)] {
+        let full = Full { key, asked: Default::default() };
+        let found = search::select_position(&db, &idx, None, None, sort, &full).map(|found| found.2);
+        assert_eq!((found.ok(), full.asked.get()), (answered.then_some(1), 1 + u32::from(answered)), "list {key}");
+    }
+}
+
+/// The numbers and the count before the search that `q` in `position` selects.
+fn in_position(db: &Base, idx: &Indexes, q: &str, position: &Found<'_>) -> (Vec<u32>, u64) {
+    let found = unbusy(|| search::select_position(db, idx, Some(q), None, None, position)).unwrap();
+    let Selection::Numbers(numbers) = found.0 else { panic!("a search selects numbers") };
+    (numbers.to_vec(), found.2)
+}
+
+/// The records that a search beside a position reads, and what it selects
+/// (#422): the blocks that hold games of the position, but every record once
+/// for a search that selects few games of the database by a single value in
+/// each term, in a position whose games a scan would find. The set of such a
+/// search is kept, and none is read while a set is, the explorer's too.
+#[test]
+fn a_position_reads_only_the_records_it_must() {
+    const BLOCK: u32 = BLOCK_ROWS;
+    const ALL: u32 = 2 * BLOCK + 3000;
+    let mut b = Builder::new();
+    let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
+    for n in 1..=ALL {
+        put(b.game(e4), 0x8a, &((n % 100) as i16).to_le_bytes());
+    }
+    b.lid(lid(&["x".to_string()], &[], &[]));
+    let f = b.write("search-position-reads");
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let Built::Ready(rows) = heads::build_base(&db, 1, &f.dir().join("rows"), &|| true).unwrap() else {
+        panic!("every record fits a row")
+    };
+    let idx = Indexes::default();
+    idx.set_heads(Arc::new(rows));
+    // The records that `q` reads among `count` games from record `first` on,
+    // whose answer it checks.
+    let reads = |q: &str, matches: fn(u32) -> bool, (first, count): (u32, usize), scans: bool| {
+        let before = idx.scanned();
+        let games: Vec<u32> = (first..).take(count).collect();
+        let (found, all) = in_position(&db, &idx, q, &Found { scans, ..Found::of(&games) });
+        let want: Vec<u32> = games.iter().copied().filter(|&n| matches(n % 100)).collect();
+        assert!(found == want && all == games.len() as u64, "{q}: {} of {all}, not {}", found.len(), want.len());
+        (idx.scanned() - before) as u32
+    };
+    let few = |moves| moves == 7;
+    assert_eq!(reads("moves:7", few, (1, 0), false), 0, "no games");
+    assert_eq!(reads("moves:7", few, (100, 1000), false), BLOCK, "games of one block");
+    assert_eq!(reads("moves:7", few, (BLOCK, 2), false), 2 * BLOCK, "of two");
+    assert_eq!(reads("moves:7", few, (ALL - 9, 10), false), 3000, "of the last");
+    assert_eq!(reads("moves:7", few, (2, 1000), true), ALL, "a scan to save");
+    assert_eq!(reads("moves:7", few, (3, 32_700), true), 0, "the set kept");
+    assert_eq!(reads("moves:7", few, (4, 1000), false), 0, "the set kept");
+    let half = |moves| moves >= 50;
+    assert_eq!(reads("moves:50..", half, (1, 1000), true), BLOCK, "a broad search");
+    assert_eq!(reads("moves:50..", half, (2, 1000), true), BLOCK, "whose set is not kept");
+    unbusy(|| search::matching(&db, &idx, "moves:50..")).unwrap();
+    assert_eq!(reads("moves:50..", half, (3, 1000), true), 0, "until the explorer keeps it");
+    let two = |moves| moves == 8 || moves == 9;
+    assert_eq!(reads("moves:8,9", two, (1, 1000), true), BLOCK, "two values in a term");
+    // Two of every five games, which a sample at a fixed step could all miss.
+    let fifths = |moves| moves % 5 >= 3;
+    let q = format!("moves:{}", (0..100).filter(|m| m % 5 >= 3).map(|m| m.to_string()).collect::<Vec<_>>().join(","));
+    assert_eq!(reads(&q, fifths, (1, 1000), true), BLOCK, "a kind that repeats");
+    // Without the rows, the database's own records are read, a batch each, and
+    // no sample of them tells a narrow search.
+    let plain = Indexes::default();
+    for scans in [false, true] {
+        let before = plain.scanned();
+        let games = [107, 108, 109 + u32::from(scans)];
+        let (found, all) = in_position(&db, &plain, "moves:7", &Found { scans, ..Found::of(&games) });
+        assert_eq!((found.as_slice(), all), (&[107][..], 3));
+        assert!((1..=u64::from(BLOCK)).contains(&(plain.scanned() - before)), "scans {scans}");
+    }
+    // Games past the records read, as of a file cut short, are not selected.
+    let (found, all) = in_position(&db, &plain, "moves:7,55", &Found::of(&[7, 8, ALL + 100, ALL + 107]));
+    assert_eq!((found.as_slice(), all), (&[7][..], 4));
 }
 
 /// [`unbusy`] asks a call again while it answers `WorkersBusy`, returns the
@@ -205,12 +403,14 @@ fn texts_and_analyses_by_their_own_layout() {
     assert_eq!(q("steinitz"), [4, 9, 12], "a word finds the author");
     assert_eq!(q("player:tal"), [7, 10], "players are game fields");
     assert_eq!(q("-result:1-0 steinitz"), [4], "a game-only term leaves them out, negated too");
+    assert_eq!(q("-result:1-0 openings"), Vec::<u32>::new(), "an analysis no less than a guiding text");
     assert_eq!(q("sort:tournament")[..3], [12, 8, 9], "titles sort among tournaments");
     assert_eq!(q("sort:annotator")[7..], [3, 5, 12, 10, 11], "authors sort as annotators");
     assert_eq!(q("sort:white")[..3], [8, 11, 12], "no other key: first ascending, by number");
     // An analysis has a date and moves, a guiding text neither (#349).
     assert_eq!(q("date:1914"), [5, 6, 11]);
     assert_eq!(q("date:1914 openings"), [11]);
+    assert_eq!(q("date:1914,3000,>=3001"), [5, 6, 11], "any date of a term");
     assert_eq!(q("-date:1914"), [1, 2, 3, 4, 7, 9, 10], "negated, the text is still left out");
     assert_eq!(q("moves:>=40"), [3, 4, 10, 11]);
     assert_eq!(q("-moves:>=40"), [1, 2, 5, 6, 7, 9]);

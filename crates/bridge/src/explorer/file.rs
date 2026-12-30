@@ -27,6 +27,8 @@ pub enum Bad {
     /// The search budget has no room for its table now; the next request
     /// tries again.
     Busy,
+    /// Every search worker stayed taken for as long as a replay waits for one.
+    WorkersBusy,
 }
 
 pub struct IndexFile {
@@ -70,7 +72,7 @@ impl IndexFile {
         if header.games > (u64::from(header.last_record) + 1).saturating_sub(u64::from(header.first_record)) {
             return Err(Bad::Corrupt("games"));
         }
-        let memory = Hold::reserve_quietly(
+        let memory = Hold::reserve_past_sets(
             table_len as usize + blocks as usize * std::mem::size_of::<Block>() + 2 * deep_table_len as usize,
         )
         .map_err(|r| if r == Refused::TooLarge { Bad::Corrupt("table larger than memory") } else { Bad::Busy })?;
@@ -101,6 +103,12 @@ impl IndexFile {
         Ok(IndexFile { file, path: path.to_path_buf(), header, blocks: decoded, deep, _memory: memory })
     }
 
+    /// The bytes [`IndexFile::deep_games`] holds in the budget.
+    pub fn deep_room(&self, structure: u64) -> usize {
+        let block = deep_bucket(structure, self.header.deep_bits) as usize / BLOCK_BUCKETS;
+        self.deep.get(block).map_or(0, |&(_, len, _)| (len as usize).saturating_mul(5))
+    }
+
     /// The games whose main line holds `structure` past the tree's pruning
     /// ply (#133), or only those that hold it beyond the tree's plies when
     /// `beyond`, with the few of other structures of its bucket that share
@@ -115,7 +123,7 @@ impl IndexFile {
         let Some(&(offset, len, crc)) = self.deep.get(bucket as usize / BLOCK_BUCKETS) else {
             return Err(Bad::Corrupt("deep bucket"));
         };
-        let memory = Hold::reserve_quietly((len as usize).saturating_mul(5)).map_err(|_| Bad::Busy)?;
+        let memory = Hold::reserve_sparing(self.deep_room(structure)).map_err(|_| Bad::Busy)?;
         let mut buf = Vec::new();
         buf.try_reserve_exact(len as usize).map_err(|_| Bad::Busy)?;
         buf.resize(len as usize, 0);

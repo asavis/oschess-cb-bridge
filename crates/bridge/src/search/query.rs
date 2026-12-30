@@ -106,10 +106,17 @@ pub struct Query {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unsupported(pub String);
 
+/// What [`parse`] reads of `text`: its first [`MAX_QUERY_CHARS`] characters,
+/// without the white space around them. What a search found is kept under
+/// this, so that no text is answered with what another one found (#422).
+pub fn read(text: &str) -> &str {
+    let end = text.char_indices().nth(MAX_QUERY_CHARS).map_or(text.len(), |(at, _)| at);
+    text[..end].trim()
+}
+
 pub fn parse(text: &str) -> Result<Query, Unsupported> {
-    let text: String = text.chars().take(MAX_QUERY_CHARS).collect();
     let mut query = Query::default();
-    for token in tokens(&text) {
+    for token in tokens(read(text)) {
         let qualifier = token.qualifier.as_deref().map(str::to_ascii_lowercase);
         if qualifier.as_deref() == Some("sort") {
             if !token.negated

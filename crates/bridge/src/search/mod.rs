@@ -17,19 +17,20 @@ mod sort;
 mod suggest;
 pub mod workers;
 
-pub use members::{Adding, Members, Position};
+pub use members::{Members, Position, WordMarks};
 pub use names::FILES_READ as NAME_FILES_READ;
 pub use scan::BATCH_BYTES;
 pub use suggest::{SuggestField, Suggestion, suggest};
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use cbformat::view::Base;
 
 use memory::{Allowance, Cancel, Evict, Held, Hold, Refused, Streams};
-use names::{BitSet, Groups, Kind, NameTable, joint_ranks};
+use names::{Groups, Kind, NameTable, joint_ranks};
 use query::{Field, Query, Sort, SortKey};
 use scan::Control;
 
@@ -39,8 +40,9 @@ use crate::sync::lock;
 
 /// Searches whose results are kept for paging.
 const KEPT_RESULTS: usize = 4;
-/// Searches kept as sets of records, for the explorer to narrow positions by
-/// (#268): a set takes a bit a record, 1.5 MB for the Mega Database.
+/// Searches kept as sets of records, for the explorer and the lists to narrow
+/// positions by (#268, #422): a set takes a bit a record, 1.5 MB for the Mega
+/// Database.
 const KEPT_SETS: usize = 4;
 /// Record numbers kept over all those results: 128 MiB.
 const KEPT_NUMBERS: usize = 32 << 20;
@@ -104,6 +106,11 @@ impl Indexes {
     /// Passes read `heads` from now on, while it stays usable.
     pub fn set_heads(&self, heads: Arc<heads::Heads>) {
         *lock(&self.heads) = Some(heads);
+    }
+
+    /// The records of the search whose text as read is `key`, when kept.
+    fn set(&self, key: &str) -> Option<Arc<Members>> {
+        lock(&self.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone())
     }
 
     /// Whether a heads file is set that passes still read.
@@ -201,6 +208,12 @@ impl Indexes {
         Ok(Held::new(keys, hold))
     }
 
+    /// Whether the records in `sort` order are kept.
+    fn has_order(&self, sort: Sort) -> bool {
+        let slot = lock(&self.orders).get(&sort).cloned();
+        slot.is_some_and(|slot| lock(&slot).is_some())
+    }
+
     /// Every record number in `sort` order.
     fn order<S: Store>(&self, db: &S, ctl: &Control<'_>, sort: Sort) -> Result<Numbers, SearchError> {
         let slot = lock(&self.orders).entry(sort).or_default().clone();
@@ -248,25 +261,23 @@ impl Indexes {
     }
 }
 
+/// Drops what `slot` retains, unless it is being built right now.
+fn clear<T>(slot: &Slot<T>) {
+    if let Ok(mut s) = slot.try_lock() {
+        s.take();
+    }
+}
+
 impl Evict for Indexes {
     /// Drops what is retained, skipping what a build holds right now. Memory
     /// still in use by a request is returned when that request ends.
     fn evict(&self) {
-        fn clear<T>(slot: &Slot<T>) {
-            if let Ok(mut s) = slot.try_lock() {
-                s.take();
-            }
-        }
         // The slots stay: one being built keeps its place and is retained.
         if let Ok(orders) = self.orders.try_lock() {
             orders.values().for_each(|slot| clear(slot));
         }
-        if let Ok(mut results) = self.results.try_lock() {
-            results.clear();
-        }
-        if let Ok(mut sets) = self.sets.try_lock() {
-            sets.clear();
-        }
+        self.evict_sets();
+        self.evict_soon();
         clear(&self.counts);
         clear(&self.player_ranks);
         clear(&self.annotator_ranks);
@@ -274,11 +285,20 @@ impl Evict for Indexes {
         clear(&self.player_groups);
         clear(&self.annotator_groups);
         clear(&self.tournament_groups);
-        clear(&self.players);
-        clear(&self.tournaments);
-        clear(&self.annotators);
-        clear(&self.titles);
         clear(&self.tournament_kinds);
+    }
+
+    fn evict_sets(&self) {
+        if let Ok(mut sets) = self.sets.try_lock() {
+            sets.clear();
+        }
+    }
+
+    fn evict_soon(&self) {
+        if let Ok(mut results) = self.results.try_lock() {
+            results.clear();
+        }
+        [&self.players, &self.tournaments, &self.annotators, &self.titles].into_iter().for_each(clear);
     }
 }
 
@@ -400,7 +420,7 @@ fn selected<S: Store>(
     position: Option<&dyn Position>,
     cancel: &Cancel,
 ) -> Result<(Selection, Sort, u64), SearchError> {
-    let q = q.unwrap_or("");
+    let q = query::read(q.unwrap_or(""));
     let query = query::parse(q).map_err(|u| SearchError::Unsupported(u.0))?;
     let sort = sort_param.or(query.sort).unwrap_or(Sort::DEFAULT);
     let heads = idx.heads();
@@ -411,7 +431,7 @@ fn selected<S: Store>(
             _ => (Selection::Numbers(idx.order(db, &ctl, sort)?), sort, 0),
         });
     }
-    let key = format!("{}|{}", sort.name(), q.trim());
+    let key = format!("{}|{q}", sort.name());
     let at = position.map(|p| p.key());
     let kept =
         lock(&idx.results).iter().find(|k| k.query == key && k.position == at).map(|k| (k.numbers.clone(), k.games));
@@ -424,14 +444,36 @@ fn selected<S: Store>(
         }
         return Ok((Selection::Numbers(numbers), sort, games));
     }
-    let members = position.map(|p| p.games(cancel)).transpose()?;
-    let games = members.as_ref().map_or(0, Members::count);
-    // A position no game reaches needs neither a sort order nor a pass.
-    let numbers = Arc::new(match &members {
-        Some(members) if query.terms.is_empty() || games == 0 => members_in(db, idx, &ctl, members, games, sort)?,
-        members => search(db, idx, &ctl, &query, sort, members.as_ref())?,
-    });
-    drop(members);
+    let find = || {
+        let Some(position) = position else { return Ok((search(db, idx, &ctl, &query, sort)?, 0)) };
+        let (members, games) = match query.terms.is_empty() {
+            true => {
+                let members = position.games(cancel)?;
+                let games = members.count();
+                (members, games)
+            }
+            false => games_among(db, idx, &ctl, (&query, q), position)?,
+        };
+        Ok((members_in(db, idx, &ctl, &members, members.count(), sort)?, games))
+    };
+    let ordered = sort.key == SortKey::Number || idx.has_order(sort);
+    let (numbers, games) = match find() {
+        // A sort order takes the most room while it is built: where there was
+        // none beside what was found, it is built alone, and all is found
+        // again beside the order kept.
+        Err(SearchError::Busy) if !ordered => {
+            idx.order(db, &ctl, sort)?;
+            find()?
+        }
+        found => found?,
+    };
+    // What was found with nothing left to look at, after a wait for a worker
+    // for example, stopped nowhere: a request superseded meanwhile gets its
+    // `409` here, as one with a kept result does.
+    if cancel.is_cancelled() {
+        return Err(SearchError::Superseded);
+    }
+    let numbers = Arc::new(numbers);
     let mut results = lock(&idx.results);
     results.push_back(Kept { query: key, position: at, numbers: numbers.clone(), games });
     while results.len() > KEPT_RESULTS || results.iter().map(|k| k.numbers.len()).sum::<usize>() > KEPT_NUMBERS {
@@ -440,6 +482,156 @@ fn selected<S: Store>(
         }
     }
     Ok((Selection::Numbers(numbers), sort, games))
+}
+
+/// The games of `position` that `query` matches, whose text as read is `key`,
+/// and how many the position has in all.
+///
+/// The set of a search is used where it is kept. It is made here only for a
+/// search that selects few games, one player's for example, in a position
+/// whose games a scan of every game finds, which the set then saves, here
+/// and in the next positions (#422). To make it takes a test of every record,
+/// which for a term of several values can cost more than the scan. Any other
+/// search is tested on the position's games alone, in a pass over the blocks
+/// of records that hold them.
+///
+/// All of it only saves time: where the budget has no room for it beside what
+/// searches retained, a set in use included, which cannot give way, the
+/// position's games are found first and the names are read then, as they are
+/// where the heads file is missing. A wait for a worker that none came free
+/// for is not made again.
+fn games_among<S: Store>(
+    db: &S,
+    idx: &Indexes,
+    ctl: &Control<'_>,
+    (query, key): (&Query, &str),
+    position: &dyn Position,
+) -> Result<(Members, u64), SearchError> {
+    // The replay, and beside it the set of what it finds and the answer.
+    let replay = position.room();
+    if room_for(db, 2, replay)
+        && let Some(set) = idx.set(key)
+        && let Some(done) = unless_busy(games_in(&set, position, ctl.cancel))?
+    {
+        return Ok(done);
+    }
+    let tested = |matcher: &scan::Matcher<'_>, members: Members| {
+        let games = members.count();
+        Ok((narrowed(db, ctl, matcher, members, games)?, games))
+    };
+    if position.scans()? {
+        let quick = query.terms.iter().all(|term| term.values.len() == 1);
+        // The set of the search too, and the pass that makes it.
+        let fits = || room_for(db, 3, pass_buffers() + replay);
+        if quick && ctl.heads.is_some_and(heads::Heads::usable) && fits() {
+            let done = with_matcher(db, idx, ctl, query, |matcher| match () {
+                () if !fits() => Ok(None),
+                () if selects_few(ctl.heads, matcher) => {
+                    let set = kept(db, idx, ctl, matcher, key)?;
+                    games_in(&set, position, ctl.cancel).map(Some)
+                }
+                () => tested(matcher, position.games(ctl.cancel)?).map(Some),
+            });
+            if let Some(done) = unless_busy(done)?.flatten() {
+                return Ok(done);
+            }
+        }
+    }
+    let members = position.games(ctl.cancel)?;
+    if members.count() == 0 {
+        return Ok((members, 0));
+    }
+    with_matcher(db, idx, ctl, query, |matcher| tested(matcher, members))
+}
+
+/// What was found, or `None` where there was no room to find it.
+fn unless_busy<T>(found: Result<T, SearchError>) -> Result<Option<T>, SearchError> {
+    match found {
+        Err(SearchError::Busy) => Ok(None),
+        found => found.map(Some),
+    }
+}
+
+/// The games of `position` in `set`, and how many it has in all.
+fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(Members, u64), SearchError> {
+    if let Some(found) = position.among(set, cancel)? {
+        return Ok(found);
+    }
+    let mut members = position.games(cancel)?;
+    let games = members.count();
+    members.intersect(set);
+    Ok((members, games))
+}
+
+/// The bytes of a set of the database's records.
+fn set_bytes<S: Store>(db: &S) -> usize {
+    Members::bytes(db.record_count() as usize + 1)
+}
+
+/// The bytes of the buffers of a pass over the database's records, at most.
+fn pass_buffers() -> usize {
+    workers::most(workers::threads(), BATCH_BYTES) * BATCH_BYTES
+}
+
+/// Whether the budget holds `sets` sets of the database's records and `more`
+/// bytes without evicting what searches retained, a sort order above all: to
+/// build one again takes longer than a set saves, and more room. It counts
+/// what is held as it is asked, so what else the work needs is held by then.
+fn room_for<S: Store>(db: &S, sets: usize, more: usize) -> bool {
+    Hold::reserve_quietly(sets * set_bytes(db) + more).is_ok()
+}
+
+/// Whether the search of `matcher` seems to select at most one record in 32,
+/// by the sample of the heads file. A wrong guess costs time alone. Without
+/// the file, which small databases never get, it says no: to read as many of
+/// the database's own records one by one can take longer than a set saves.
+fn selects_few(heads: Option<&heads::Heads>, matcher: &scan::Matcher<'_>) -> bool {
+    let Some(heads) = heads.filter(|h| h.usable()) else { return false };
+    let (mut tested, mut found) = (0, 0);
+    for r in heads.sample() {
+        tested += 1;
+        found += u32::from(matcher.matches(&r));
+    }
+    tested > 0 && found * 32 <= tested
+}
+
+/// The records of `members`, `count` of them, that `matcher` matches: those
+/// it does not are taken out, by one pass over the blocks that hold some.
+fn narrowed<S: Store>(
+    db: &S,
+    ctl: &Control<'_>,
+    matcher: &scan::Matcher<'_>,
+    members: Members,
+    count: u64,
+) -> Result<Members, SearchError> {
+    let seen = scan::scan(db, ctl, |_| Ok((WordMarks::removing(&members), 0)), &Narrowing(matcher, &members), |_| {})?;
+    let seen: u64 = seen.into_iter().map(|(_, seen)| seen).sum();
+    if seen == count {
+        return Ok(members);
+    }
+    // Some are not among the records read, of a file cut short meanwhile, and
+    // were not tested.
+    marked(db, ctl, matcher, Some(&members))
+}
+
+/// Takes the records a query does not match out of a set, and counts those of
+/// the set it tested.
+struct Narrowing<'m, 'a>(&'m scan::Matcher<'a>, &'m Members);
+
+impl<'s> scan::Visit<(WordMarks<'s>, u64)> for Narrowing<'_, '_> {
+    fn visit(&self, (removing, seen): &mut (WordMarks<'s>, u64), r: &impl Head) -> Result<(), SearchError> {
+        if self.1.contains(r.id()) {
+            *seen += 1;
+            if !self.0.matches(r) {
+                removing.mark(r.id());
+            }
+        }
+        Ok(())
+    }
+
+    fn reads(&self, numbers: RangeInclusive<u32>) -> bool {
+        self.1.any_in(numbers)
+    }
 }
 
 /// Numbers of a set or of a sort order that a worker passes at a time.
@@ -576,13 +768,12 @@ impl<'h> scan::Visit<(Vec<u32>, Allowance<'h>)> for TitleKeys {
     }
 }
 
-/// The numbers of the records a query matches, among the games of a
-/// position when one is given.
-struct Matching<'m, 'a>(&'m scan::Matcher<'a>, Option<&'m Members>);
+/// The numbers of the records a query matches.
+struct Matching<'m, 'a>(&'m scan::Matcher<'a>);
 
 impl<'h> scan::Visit<(Vec<u32>, Allowance<'h>)> for Matching<'_, '_> {
     fn visit(&self, acc: &mut (Vec<u32>, Allowance<'h>), r: &impl Head) -> Result<(), SearchError> {
-        if self.1.is_none_or(|m| m.contains(r.id())) && self.0.matches(r) {
+        if self.0.matches(r) {
             push_u32(&mut acc.0, r.id(), &mut acc.1)?;
         }
         Ok(())
@@ -603,44 +794,79 @@ fn push_u32(v: &mut Vec<u32>, x: u32, allow: &mut Allowance<'_>) -> Result<(), R
 /// each position's games by (#268); `None` for a search without terms. One
 /// pass over the database finds them, and the set is kept with the latest
 /// such searches under the search's text, so the next positions narrowed by
-/// it need no pass. A pass refused for memory or workers is `Busy`.
+/// it, in the explorer or in a list, need no pass. A pass refused for memory
+/// or workers is `Busy`.
 pub fn matching(db: &Base, idx: &Indexes, q: &str) -> Result<Option<Arc<Members>>, SearchError> {
     with_store!(db, db => matching_in(db, idx, q))
 }
 
 fn matching_in<S: Store>(db: &S, idx: &Indexes, q: &str) -> Result<Option<Arc<Members>>, SearchError> {
+    let q = query::read(q);
     let query = query::parse(q).map_err(|u| SearchError::Unsupported(u.0))?;
     if query.terms.is_empty() {
         return Ok(None);
     }
-    let key = q.trim();
-    if let Some(set) = lock(&idx.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone()) {
-        return Ok(Some(set));
-    }
     idx.gate.enter();
-    let cancel = Cancel::never();
     let heads = idx.heads();
-    let ctl = Control { cancel: &cancel, scanned: &idx.scanned, heads: heads.as_deref() };
-    let set = Members::new(db.record_count() as usize + 1)?;
-    with_matcher(db, idx, &ctl, &query, |matcher| {
-        scan::scan(db, &ctl, |_| Ok(()), &Marking(matcher, &set), |_| {}).map(drop)
-    })?;
-    let set = Arc::new(set);
+    let ctl = Control { cancel: &Cancel::never(), scanned: &idx.scanned, heads: heads.as_deref() };
+    set_of(db, idx, &ctl, &query, q).map(Some)
+}
+
+/// The records `query` selects, whose text as read is `key`
+/// ([`query::read`]): the set kept under that text, else found by one pass
+/// and kept.
+fn set_of<S: Store>(
+    db: &S,
+    idx: &Indexes,
+    ctl: &Control<'_>,
+    query: &Query,
+    key: &str,
+) -> Result<Arc<Members>, SearchError> {
+    match idx.set(key) {
+        Some(set) => Ok(set),
+        None => with_matcher(db, idx, ctl, query, |matcher| kept(db, idx, ctl, matcher, key)),
+    }
+}
+
+/// The records `matcher` matches as a set, found by one pass and kept under
+/// `key` with the latest [`KEPT_SETS`].
+fn kept<S: Store>(
+    db: &S,
+    idx: &Indexes,
+    ctl: &Control<'_>,
+    matcher: &scan::Matcher<'_>,
+    key: &str,
+) -> Result<Arc<Members>, SearchError> {
+    let set = Arc::new(marked(db, ctl, matcher, None)?);
     let mut sets = lock(&idx.sets);
     sets.push_back((key.to_string(), Arc::clone(&set)));
     while sets.len() > KEPT_SETS {
         sets.pop_front();
     }
-    Ok(Some(set))
+    Ok(set)
 }
 
-/// Marks the records a query matches in a set.
-struct Marking<'m, 'a>(&'m scan::Matcher<'a>, &'m Members);
+/// The records `matcher` matches as a set, of those in `among` when given,
+/// found by one pass: each worker marks those of its range, which it reads in
+/// number order, a word at a time.
+fn marked<S: Store>(
+    db: &S,
+    ctl: &Control<'_>,
+    matcher: &scan::Matcher<'_>,
+    among: Option<&Members>,
+) -> Result<Members, SearchError> {
+    let set = Members::new(db.record_count() as usize + 1)?;
+    scan::scan(db, ctl, |_| Ok(WordMarks::adding(&set)), &Marking(matcher, among), |_| {})?;
+    Ok(set)
+}
 
-impl scan::Visit<()> for Marking<'_, '_> {
-    fn visit(&self, _: &mut (), r: &impl Head) -> Result<(), SearchError> {
-        if self.0.matches(r) {
-            self.1.insert(r.id());
+/// WordMarks the records a query matches in a set, of those in another when given.
+struct Marking<'m, 'a>(&'m scan::Matcher<'a>, Option<&'m Members>);
+
+impl<'s> scan::Visit<WordMarks<'s>> for Marking<'_, '_> {
+    fn visit(&self, marks: &mut WordMarks<'s>, r: &impl Head) -> Result<(), SearchError> {
+        if self.1.is_none_or(|among| among.contains(r.id())) && self.0.matches(r) {
+            marks.mark(r.id());
         }
         Ok(())
     }
@@ -682,40 +908,46 @@ fn with_matcher<S: Store, T>(
     f(&matcher)
 }
 
-/// The records `query` matches, among `members` when given, in `sort` order:
-/// the pass that evaluates the query tests the membership first.
+/// The records `query` matches, in `sort` order.
 fn search<S: Store>(
     db: &S,
     idx: &Indexes,
     ctl: &Control<'_>,
     query: &Query,
     sort: Sort,
-    members: Option<&Members>,
 ) -> Result<Held<Vec<u32>>, SearchError> {
     let found = Mutex::new(Hold::default());
-    let parts = with_matcher(db, idx, ctl, query, |matcher| {
-        scan::scan(db, ctl, |_| Ok((Vec::new(), Allowance::new(&found))), &Matching(matcher, members), |_| {})
+    let (set, parts) = with_matcher(db, idx, ctl, query, |matcher| {
+        if sort.key != SortKey::Number && room_for(db, 1, pass_buffers()) {
+            return Ok((Some(marked(db, ctl, matcher, None)?), Vec::new()));
+        }
+        let list = |_| Ok((Vec::new(), Allowance::new(&found)));
+        Ok((None, scan::scan(db, ctl, list, &Matching(matcher), |_| {})?))
     })?;
     let parts: Vec<Vec<u32>> = parts.into_iter().map(|(numbers, _)| numbers).collect();
+    if sort.key != SortKey::Number {
+        let set = match set {
+            Some(set) => set,
+            // The set is made of the matches listed, once the workers have
+            // returned their buffers.
+            None => {
+                let set = Members::new(db.record_count() as usize + 1)?;
+                let mut marks = WordMarks::adding(&set);
+                parts.iter().flatten().for_each(|&n| marks.mark(n));
+                drop(marks);
+                set
+            }
+        };
+        drop((parts, found));
+        return members_in(db, idx, ctl, &set, set.count(), sort);
+    }
     let matches: usize = parts.iter().map(Vec::len).sum();
     let mut hold = Hold::reserve(matches * 4)?;
     let mut out: Vec<u32> = Vec::new();
     out.try_reserve_exact(matches).map_err(|_| Refused::Busy)?;
-    match sort {
-        Sort { key: SortKey::Number, descending } => {
-            parts.iter().for_each(|p| out.extend_from_slice(p));
-            if descending {
-                out.reverse();
-            }
-        }
-        _ => {
-            let set_hold = Mutex::new(Hold::default());
-            let mut set = BitSet::new(db.record_count() as usize + 1, &mut Allowance::new(&set_hold))?;
-            parts.iter().flatten().for_each(|&n| set.insert(n as usize));
-            drop(parts);
-            drop(found);
-            out.extend(idx.order(db, ctl, sort)?.iter().copied().filter(|&n| set.contains(n as usize)));
-        }
+    parts.iter().for_each(|p| out.extend_from_slice(p));
+    if sort.descending {
+        out.reverse();
     }
     hold.shrink(out.capacity() * 4);
     Ok(Held::new(out, hold))

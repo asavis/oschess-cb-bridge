@@ -480,7 +480,7 @@ pub fn opened<T>(progress: &Progress, open: impl Fn() -> Result<T, Bad>) -> Resu
 pub fn grow(hold: &mut Hold, more: usize, progress: &Progress) -> Result<(), SearchError> {
     let deadline = Instant::now() + MEMORY_WAIT;
     loop {
-        match hold.grow_quietly(more) {
+        match hold.grow_past_sets(more) {
             Ok(()) => return Ok(()),
             Err(Refused::Busy) if Instant::now() < deadline && !progress.stopped() => {
                 std::thread::sleep(Duration::from_millis(100));

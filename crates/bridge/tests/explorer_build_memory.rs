@@ -13,9 +13,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bridge::explorer::format::structure;
+use bridge::explorer::positions::Games;
 use bridge::explorer::runs::{Limits, MEMORY_WAIT, Progress};
 use bridge::explorer::stream::BATCH;
 use bridge::explorer::{self, Loaded};
+use bridge::search::Position;
 use bridge::search::memory::{Hold, budget, held};
 use bridge::search::workers::threads;
 use cbformat::fixture::{Builder, TempDb, words};
@@ -318,12 +320,14 @@ fn measured<T>(build: impl FnOnce() -> T, progress: &Progress) -> (T, Vec<(&'sta
 
 /// The index of the crowded database counts every game at the start, and
 /// finds each crowded game in the bucket of the start's structure, beyond
-/// the tree's plies.
+/// the tree's plies. A list there is told of the room its replay holds.
 fn counts_every_game(loaded: &Loaded) {
     let start = Board::startpos();
     let all = u64::from(OTHERS + CROWDED);
     assert_eq!((loaded.games(), loaded.lookup(start.hash()).unwrap().unwrap().counts.games), (all, all));
-    let (games, _memory) = loaded.base.deep_games(structure(&start), true).unwrap();
+    let (games, memory) = loaded.base.deep_games(structure(&start), true).unwrap();
+    let room = Games { loaded, board: &start }.room();
+    assert!(memory.bytes() > games.len() && room > memory.bytes(), "{room} for {}", memory.bytes());
     let crowded: Vec<u32> = games.into_iter().filter(|&g| g > OTHERS).collect();
     assert!(crowded.iter().copied().eq(OTHERS + 1..=OTHERS + CROWDED), "{} crowded games found", crowded.len());
 }

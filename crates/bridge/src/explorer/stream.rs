@@ -39,7 +39,7 @@ use cbformat::replay;
 
 use crate::indexdir::{crc32, crc32_update, u32_at, u64_at};
 use crate::search::memory::{Evict, Hold, Refused, register};
-use crate::search::{Adding, Members};
+use crate::search::{Members, WordMarks};
 use crate::sync::lock;
 
 use super::file::Bad;
@@ -475,23 +475,23 @@ pub(super) struct Starts {
 impl Starts {
     /// Where a scan notes the starts of a block's games.
     pub fn noting(&self) -> Noting<'_> {
-        Noting { standard: Adding::to(&self.standard), set_up: Adding::to(&self.set_up) }
+        Noting { standard: WordMarks::adding(&self.standard), set_up: WordMarks::adding(&self.set_up) }
     }
 }
 
 /// The starts of a block's games, noted a word of numbers at a time as a
 /// scan reads their slots in order.
 pub(super) struct Noting<'a> {
-    standard: Adding<'a>,
-    set_up: Adding<'a>,
+    standard: WordMarks<'a>,
+    set_up: WordMarks<'a>,
 }
 
 impl Noting<'_> {
     /// Notes the start of game `number`, whose entry is `entry`.
     pub fn note(&mut self, number: u32, entry: &Entry) {
         match (entry.indexed(), entry.setup()) {
-            (true, false) => self.standard.add(number),
-            (true, true) => self.set_up.add(number),
+            (true, false) => self.standard.mark(number),
+            (true, true) => self.set_up.mark(number),
             (false, _) => {}
         }
     }
@@ -525,7 +525,7 @@ impl Stream {
             return Err(Bad::Corrupt("stream layout"));
         }
         let table_len = TABLE_ENTRY * blocks as usize;
-        let memory = Hold::reserve_quietly(table_len + blocks as usize * size_of::<Block>()).map_err(|r| {
+        let memory = Hold::reserve_past_sets(table_len + blocks as usize * size_of::<Block>()).map_err(|r| {
             if r == Refused::TooLarge { Bad::Corrupt("stream table larger than memory") } else { Bad::Busy }
         })?;
         let mut table = Vec::new();

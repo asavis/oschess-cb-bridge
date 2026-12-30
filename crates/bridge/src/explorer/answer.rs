@@ -26,6 +26,7 @@ use crate::store::{Head, Store, with_store};
 use super::file::Bad;
 use super::format::{Counts, NO_MOVE, Stats, TOP_GAMES, order_moves, rank_top, structure, unpack_move};
 use super::masks::Masks;
+use super::positions;
 use super::recent;
 use super::runs::Progress;
 use super::source::average_elo;
@@ -71,13 +72,13 @@ pub fn route(app: &App, entry: &Entry, req: &Request) -> Response {
         return match narrowed(&open, &loaded, &board, &q) {
             Ok((stats, games)) => ok(render_with(&open.db, &board, stats, &loaded, Some(Filter { q: &q, games }))),
             Err(Narrowing::Search(e)) => crate::api::search_error(app, entry, open.generation, e),
-            Err(Narrowing::Index(Bad::Busy)) => busy(),
+            Err(Narrowing::Index(Bad::Busy | Bad::WorkersBusy)) => busy(),
             Err(Narrowing::Index(_)) => rebuilding(app, entry),
         };
     }
     match stats(&loaded, &board, &Cancel::never()) {
         Ok(stats) => ok(render(&open.db, &board, stats, &loaded)),
-        Err(Bad::Busy) => busy(),
+        Err(Bad::Busy | Bad::WorkersBusy) => busy(),
         Err(_) => rebuilding(app, entry),
     }
 }
@@ -108,75 +109,98 @@ fn narrowed(open: &Opened, loaded: &Loaded, board: &Board, q: &str) -> Result<(O
         None => return Err(Narrowing::Search(SearchError::Bug("a search with terms selects a set"))),
     };
     let cancel = Cancel::never();
-    let games = super::positions::games(loaded, board, &cancel).map_err(Narrowing::Search)?;
-    let found = walk(loaded, board, &games, &selected, &cancel).map_err(Narrowing::Index)?;
+    let few = positions::few(loaded, board, &selected, &cancel).map_err(Narrowing::Search)?;
+    let (parts, games) = match few {
+        Some(games) => (walk(loaded, board, None, &selected, &cancel, &Counted), games),
+        None => {
+            let games = positions::games(loaded, board, &cancel).map_err(Narrowing::Search)?;
+            (walk(loaded, board, Some(&games), &selected, &cancel, &Counted), games.count())
+        }
+    };
+    let found = merged(parts.map_err(Narrowing::Index)?);
     let stats = found.filter(|f| f.counts.games > 0).map(Found::into_stats);
-    let games = games.count();
     recent::cache().put(key, Arc::new(recent::Narrowed { stats: stats.clone(), games }));
     Ok((stats, games))
 }
 
-/// The games of `board` in `games` that are in `selected`, each replayed to
-/// its first visit and counted there, as [`replay_with`] counts the games it
-/// finds: on the calling thread, taken as one of the shared workers, when one
-/// worker would take them all, else on at most half of them, each taking the
-/// games of [`WALK_WORDS_AT_ONCE`] words of the sets at a time. Each is a game
-/// of the position, so a game that does not reach it is damage, `Corrupt`.
-fn walk(
+/// The games of `selected` that reach `board`, each replayed to its first visit
+/// and kept by `keep` in the part of the worker that replayed it, as
+/// [`replay_with`] keeps the games it finds. With `games`, the games of the
+/// position, only those in both sets are replayed, and one that does not reach
+/// the position is damage, `Corrupt`; without, every selected game is, and one
+/// that does not reach it is passed over. The parts: from the calling thread,
+/// taken as one of the shared workers, when one worker would take them all,
+/// else from at most half of them, each taking the games of
+/// [`WALK_WORDS_AT_ONCE`] words of the sets at a time. It stops at its next
+/// game once `cancel` is, and is then `Busy`.
+pub(super) fn walk<K: Keep>(
     loaded: &Loaded,
     board: &Board,
-    games: &Members,
+    games: Option<&Members>,
     selected: &Members,
     cancel: &Cancel,
-) -> Result<Option<Found>, Bad> {
+    keep: &K,
+) -> Result<Vec<K::Part>, Bad> {
     let target = Target::of(board);
-    let count = |game: u32, found: &mut Found| -> Result<(), Bad> {
-        let hit = loaded.stream.find(game, &target)?.ok_or(Bad::Corrupt("a game of the position"))?;
-        Counted.add(found, game, hit);
-        Ok(())
-    };
-    // The games of words `words` that are selected, in number order.
-    let each = |words: std::ops::Range<usize>, found: &mut Found| -> Result<(), Bad> {
+    // The games of words `words` to look at, in number order.
+    let each = |words: std::ops::Range<usize>, part: &mut K::Part| -> Result<(), Bad> {
         for word in words {
-            let mut bits = games.word(word) & selected.word(word);
+            let mut bits = selected.word(word) & games.map_or(!0, |g| g.word(word));
             while bits != 0 {
-                count((word * 64) as u32 + bits.trailing_zeros(), found)?;
+                if cancel.is_cancelled() {
+                    return Err(Bad::Busy);
+                }
+                let game = (word * 64) as u32 + bits.trailing_zeros();
+                match loaded.stream.find(game, &target)? {
+                    Some(hit) => keep.add(part, game, hit),
+                    None if games.is_some() => return Err(Bad::Corrupt("a game of the position")),
+                    None => {}
+                }
                 bits &= bits - 1;
             }
         }
         Ok(())
     };
-    let words = games.words();
-    let all = games.count();
+    let words = selected.words();
+    let all = games.map_or(u64::MAX, Members::count).min(selected.count());
     if all <= DEEP_GAMES_PER_WORKER as u64 {
-        let _worker = workers::one(cancel).map_err(|_| Bad::Busy)?;
-        let _memory = Hold::reserve(Found::BYTES).map_err(|_| Bad::Busy)?;
-        let mut found = Found::new().ok_or(Bad::Busy)?;
-        each(0..words, &mut found)?;
-        return Ok(Some(found));
+        let _worker = workers::one(cancel).map_err(unfinished)?;
+        let _memory = Hold::reserve(K::BYTES).map_err(|_| Bad::Busy)?;
+        let mut part = keep.part().ok_or(Bad::Busy)?;
+        each(0..words, &mut part)?;
+        return Ok(vec![part]);
     }
     let want = (all as usize).div_ceil(DEEP_GAMES_PER_WORKER).min((threads() / 2).max(1));
     let next = workers::Parts::new(words.div_ceil(WALK_WORDS_AT_ONCE));
-    let parts = workers::run(want, Found::BYTES, cancel, |w| {
-        let mut found = Found::new().ok_or(SearchError::Busy)?;
+    let parts = workers::run(want, K::BYTES, cancel, |w| {
+        let mut part = keep.part().ok_or(SearchError::Busy)?;
         while let Some(taken) = next.take(w, cancel)? {
             let start = taken * WALK_WORDS_AT_ONCE;
-            if let Err(damaged) = each(start..(start + WALK_WORDS_AT_ONCE).min(words), &mut found) {
+            if let Err(damaged) = each(start..(start + WALK_WORDS_AT_ONCE).min(words), &mut part) {
                 return Ok(Err(damaged));
             }
         }
-        Ok(Ok(found))
+        Ok(Ok(part))
     })
-    .map_err(|_| Bad::Busy)?;
-    let mut all: Option<Found> = None;
-    for part in parts {
-        let part = part?;
-        match &mut all {
-            Some(all) => all.merge(&part),
-            None => all = Some(part),
-        }
+    .map_err(unfinished)?;
+    parts.into_iter().collect()
+}
+
+/// Why workers did not finish a replay, which keeps what it finds damaged
+/// apart: none came free, or the memory or `cancel` stopped it.
+fn unfinished(e: SearchError) -> Bad {
+    match e {
+        SearchError::WorkersBusy => Bad::WorkersBusy,
+        _ => Bad::Busy,
     }
-    Ok(all)
+}
+
+/// The parts of the workers as one; `None` of none.
+fn merged(parts: Vec<Found>) -> Option<Found> {
+    parts.into_iter().reduce(|mut all, part| {
+        all.merge(&part);
+        all
+    })
 }
 
 /// The position `fen` names; else its answer: `400` naming `fen` for a FEN
@@ -482,13 +506,7 @@ fn replay(
     beyond: bool,
     cancel: &Cancel,
 ) -> Result<Option<Found>, Bad> {
-    let mut all: Option<Found> = None;
-    for part in replay_with(loaded, board, target, beyond, cancel, &Counted)? {
-        match &mut all {
-            Some(all) => all.merge(&part),
-            None => all = Some(part),
-        }
-    }
+    let all = merged(replay_with(loaded, board, target, beyond, cancel, &Counted)?);
     Ok(all.filter(|all| all.counts.games > 0))
 }
 
@@ -523,6 +541,12 @@ impl Keep for Counted {
     }
 }
 
+/// The bytes [`replay_with`] holds in the budget at most for `board`, whether
+/// it counts the games or lists them.
+pub(super) fn replay_room(loaded: &Loaded, board: &Board) -> usize {
+    loaded.base.deep_room(structure(board)) + (threads() / 2).max(1) * Counted::BYTES
+}
+
 /// The games that hold `board`'s structure, only those that hold it beyond
 /// the tree's plies when `beyond`, replayed to `target` from the move stream
 /// ([`IndexFile::deep_games`] names the candidates), each that reaches it
@@ -530,7 +554,7 @@ impl Keep for Counted {
 /// thread, taken as one of the shared workers, when one worker would take
 /// them all, else on at most half of them, so that searches keep the rest.
 /// The parts; none when no game holds the structure. Either waits for its
-/// first worker as a search does, and is `Busy` when none comes free. A
+/// first worker as a search does, and is `WorkersBusy` when none comes free. A
 /// replay stops at its next game once `cancel` is, and the answer is then
 /// `Busy`; a stream found damaged is `Corrupt`.
 ///
@@ -555,7 +579,7 @@ pub(super) fn replay_with<K: Keep>(
     };
     if games.len() <= DEEP_GAMES_PER_WORKER {
         // Requests at once never replay on more threads than the workers.
-        let _worker = workers::one(cancel).map_err(|_| Bad::Busy)?;
+        let _worker = workers::one(cancel).map_err(unfinished)?;
         let _memory = Hold::reserve(K::BYTES).map_err(|_| Bad::Busy)?;
         let mut part = keep.part().ok_or(Bad::Busy)?;
         for &game in &games {
@@ -582,7 +606,7 @@ pub(super) fn replay_with<K: Keep>(
         }
         Ok(Ok(part))
     })
-    .map_err(|_| Bad::Busy)?;
+    .map_err(unfinished)?;
     parts.into_iter().collect()
 }
 

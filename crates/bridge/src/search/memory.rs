@@ -53,6 +53,29 @@ impl Hold {
         Ok(hold)
     }
 
+    /// Reserves `bytes` for what an answer cannot do without and is not worth
+    /// a sort order: the sets of searches give way to it, and what else is made
+    /// again sooner than an order.
+    pub fn reserve_sparing(bytes: usize) -> Result<Hold, Refused> {
+        let mut hold = Hold(0);
+        hold.grow_past(bytes, &[SETS, SOON])?;
+        Ok(hold)
+    }
+
+    /// Reserves `bytes` for what a position index cannot do without: only the
+    /// sets of searches give way to it.
+    pub fn reserve_past_sets(bytes: usize) -> Result<Hold, Refused> {
+        let mut hold = Hold(0);
+        hold.grow_past_sets(bytes)?;
+        Ok(hold)
+    }
+
+    /// Reserves `more` bytes on top of those held, as
+    /// [`Hold::reserve_past_sets`] does.
+    pub fn grow_past_sets(&mut self, more: usize) -> Result<(), Refused> {
+        self.grow_past(more, &[SETS])
+    }
+
     /// Reserves `bytes` without evicting what searches retained: background
     /// work such as a position index yields to searches, and is refused
     /// `Busy` rather than taking their memory.
@@ -65,22 +88,26 @@ impl Hold {
     /// Reserves `more` bytes on top of those held, as [`Hold::reserve_quietly`]
     /// does: never evicting.
     pub fn grow_quietly(&mut self, more: usize) -> Result<(), Refused> {
-        let total = self.0.checked_add(more).filter(|&t| t <= budget()).ok_or(Refused::TooLarge)?;
-        if !take(more) {
-            return Err(Refused::Busy);
-        }
-        self.0 = total;
-        Ok(())
+        self.grow_past(more, &[])
     }
 
-    /// Reserves `more` bytes on top of those held.
+    /// Reserves `more` bytes on top of those held. Everything retained gives
+    /// way, what takes longest to make again last.
     pub fn grow(&mut self, more: usize) -> Result<(), Refused> {
+        self.grow_past(more, &[SETS, SOON, ALL])
+    }
+
+    /// Reserves `more` bytes on top of those held, the caches dropping what
+    /// each of `stages` names, one after another, until there is room.
+    fn grow_past(&mut self, more: usize, stages: &[Stage]) -> Result<(), Refused> {
         let total = self.0.checked_add(more).filter(|&t| t <= budget()).ok_or(Refused::TooLarge)?;
-        if !take(more) {
-            evict_all();
-            if !take(more) {
-                return Err(Refused::Busy);
-            }
+        let room = take(more)
+            || stages.iter().any(|&stage| {
+                each_cache(stage);
+                take(more)
+            });
+        if !room {
+            return Err(Refused::Busy);
         }
         self.0 = total;
         Ok(())
@@ -176,8 +203,23 @@ impl Drop for Allowance<'_> {
 
 /// A cache that can drop what it retains when the budget runs short.
 pub trait Evict: Send + Sync {
+    /// Drops all of it.
     fn evict(&self);
+
+    /// Drops the sets of searches, which one pass over the headers makes
+    /// again: they only save time, so no answer is refused for them (#422).
+    fn evict_sets(&self) {}
+
+    /// Drops the tables of names and what searches found, which are read or
+    /// found again sooner than a sort order is built.
+    fn evict_soon(&self) {}
 }
+
+/// What a cache drops at one stage of making room.
+type Stage = fn(&dyn Evict);
+const SETS: Stage = |cache| cache.evict_sets();
+const SOON: Stage = |cache| cache.evict_soon();
+const ALL: Stage = |cache| cache.evict();
 
 static CACHES: Mutex<Vec<Weak<dyn Evict>>> = Mutex::new(Vec::new());
 
@@ -189,9 +231,13 @@ pub fn register(cache: Weak<dyn Evict>) {
 
 /// Drops what the caches retain (#365), or when the budget runs short.
 pub fn evict_all() {
+    each_cache(ALL);
+}
+
+fn each_cache(stage: Stage) {
     let live: Vec<Arc<dyn Evict>> = lock(&CACHES).iter().filter_map(Weak::upgrade).collect();
     for cache in live {
-        cache.evict();
+        stage(&*cache);
     }
 }
 

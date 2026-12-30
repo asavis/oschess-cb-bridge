@@ -1,6 +1,7 @@
 //! Parallel passes over a database's header records, and the compiled search
 //! predicate they evaluate.
 
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbformat::game::{ROUND_TEXT_BYTES, RecordKind, TimeControl, round_text};
@@ -36,9 +37,21 @@ pub struct Control<'a> {
 /// the rows of its heads file alike.
 pub trait Visit<T>: Sync {
     fn visit(&self, acc: &mut T, r: &impl Head) -> Result<(), SearchError>;
+
+    /// Whether a pass has to read the records `numbers`, a batch of them.
+    fn reads(&self, _numbers: RangeInclusive<u32>) -> bool {
+        true
+    }
 }
 
-/// Visits every record, in parallel over contiguous ranges of numbers, on the
+/// The records that a worker reads at once from `first` on, `last` its last:
+/// as an inclusive range, whose end may be the last number there is.
+fn batch(first: u64, last: u64) -> RangeInclusive<u32> {
+    first as u32..=last.min(first + u64::from(CHUNK) - 1) as u32
+}
+
+/// Visits every record, but for the batches that `visit` needs no record of
+/// ([`Visit::reads`]), in parallel over contiguous ranges of numbers, on the
 /// workers [`workers::run`] grants. Each worker folds its range, in number
 /// order, into its own accumulator, made by `init` from the number of records
 /// it will visit and finished by `finish`; the accumulators come back in range
@@ -71,7 +84,12 @@ pub fn scan<S: Store, T: Send>(
             if w.stopped() || ctl.cancel.is_cancelled() {
                 return Err(SearchError::Superseded);
             }
-            let batch = (last - next + 1).min(u64::from(CHUNK)) as usize;
+            let numbers = batch(next, last);
+            let batch = numbers.clone().count();
+            if !visit.reads(numbers) {
+                next += batch as u64;
+                continue;
+            }
             let read = visit_records(db, next as u32, batch, &mut buf, &mut acc, visit)?;
             if read == 0 {
                 break;
@@ -107,6 +125,9 @@ fn scan_heads<S: Store, T: Send>(
                 return Err(SearchError::Superseded);
             }
             let number = block * CHUNK + 1;
+            if !visit.reads(batch(u64::from(number), u64::from(heads.records))) {
+                continue;
+            }
             let read = match heads.read_block(block, &mut buf) {
                 Some(rows) => {
                     for i in 0..rows as usize {
@@ -173,12 +194,8 @@ enum Test {
     },
     Result(String),
     Eco(Vec<TextCmp>),
-    /// All the comparisons, on a date whose first `known` characters have no `?`.
-    Date {
-        cmps: Vec<TextCmp>,
-        known: usize,
-    },
-    DateContains(String),
+    /// Any of a term's values, on the date's text, which is written once.
+    Date(Vec<DateTest>),
     Round(String),
     Moves(IntCmp),
     Elo(IntCmp),
@@ -194,6 +211,31 @@ enum Test {
         marked: BitSet,
     },
     Never,
+}
+
+/// What one value of a `date:` term asks of a date's text.
+enum DateTest {
+    StartsWith(Vec<u8>),
+    /// All the comparisons, on a date whose first `known` characters have no `?`.
+    Compared {
+        cmps: Vec<TextCmp>,
+        known: usize,
+    },
+    Contains(String),
+    Never,
+}
+
+impl DateTest {
+    fn holds(&self, date: &[u8; 10]) -> bool {
+        match self {
+            DateTest::StartsWith(prefix) => date.starts_with(prefix),
+            DateTest::Compared { cmps, known } => {
+                !date[..(*known).min(10)].contains(&b'?') && cmps.iter().all(|c| c.holds(date))
+            }
+            DateTest::Contains(needle) => std::str::from_utf8(date).is_ok_and(|d| d.contains(needle.as_str())),
+            DateTest::Never => false,
+        }
+    }
 }
 
 struct CompiledTerm {
@@ -258,8 +300,11 @@ impl<'a> Matcher<'a> {
         };
         let mut terms = Vec::with_capacity(query.terms.len());
         for term in &query.terms {
+            // One test takes all the dates of a term, any other one value.
+            let a_test = if term.field == Field::Date { term.values.len().max(1) } else { 1 };
             let mut tests = Vec::with_capacity(term.values.len());
-            for v in &term.values {
+            for values in term.values.chunks(a_test) {
+                let v = &values[0];
                 let needle = v.text.to_lowercase();
                 tests.push(match term.field {
                     Field::Text => Test::Text {
@@ -282,7 +327,7 @@ impl<'a> Matcher<'a> {
                     Field::Result => Test::Result(v.text.clone()),
                     Field::Round => Test::Round(needle),
                     Field::Eco => Test::Eco(text_cmps(v.text.as_bytes(), v)),
-                    Field::Date => date_test(v),
+                    Field::Date => Test::Date(values.iter().map(date_test).collect()),
                     Field::Moves => Test::Moves(int_cmp(v)),
                     Field::Elo => Test::Elo(int_cmp(v)),
                     Field::WhiteElo => Test::WhiteElo(int_cmp(v)),
@@ -301,15 +346,16 @@ impl<'a> Matcher<'a> {
     }
 
     pub fn matches(&self, r: &impl Head) -> bool {
-        let other = r.other().map(|(title, author)| Other {
-            title: self.titles.map_or(title, |t| t.slot(title)),
-            author,
-            analysis: r.kind() == RecordKind::Analysis,
-        });
-        if other.as_ref().is_some_and(|o| self.games_only || (self.texts_out && !o.analysis)) {
-            return false;
-        }
-        self.terms.iter().all(|t| t.tests.iter().any(|test| test.holds(r, other.as_ref())) != t.negated)
+        // Nearly every record is a game: its tests are compiled apart from
+        // those of the others, and take half the time (#422).
+        let Some((title, author)) = r.other() else {
+            return self.terms.iter().all(|t| t.tests.iter().any(|test| test.holds(r)) != t.negated);
+        };
+        let title = self.titles.map_or(title, |t| t.slot(title));
+        let other = Other { title, author, analysis: r.kind() == RecordKind::Analysis };
+        !self.games_only
+            && (other.analysis || !self.texts_out)
+            && self.terms.iter().all(|t| t.tests.iter().any(|test| test.holds_for(r, &other)) != t.negated)
     }
 }
 
@@ -338,35 +384,40 @@ fn marked(tables: &Tables<'_>, class: TimeControl, allow: &mut Allowance<'_>) ->
     Ok(set)
 }
 
-fn date_test(v: &Value) -> Test {
+fn date_test(v: &Value) -> DateTest {
     let low = normalize_date(&v.text);
     if v.cmp == Cmp::Equal {
         return match low {
-            Some(prefix) => Test::Date { cmps: vec![TextCmp::Prefix(prefix.into_bytes())], known: 0 },
-            None => Test::DateContains(v.text.to_lowercase()),
+            Some(prefix) => DateTest::StartsWith(prefix.into_bytes()),
+            None => DateTest::Contains(v.text.to_lowercase()),
         };
     }
     let high = if v.cmp == Cmp::Range { v.upper.as_deref().and_then(normalize_date) } else { low.clone() };
-    let (Some(low), Some(high)) = (low, high) else { return Test::Never };
+    let (Some(low), Some(high)) = (low, high) else { return DateTest::Never };
     let known = if v.cmp == Cmp::Range { low.len().max(high.len()) } else { low.len() };
     let bounds = Value { text: low.clone(), cmp: v.cmp.clone(), upper: Some(high) };
-    Test::Date { cmps: text_cmps(low.as_bytes(), &bounds), known }
+    DateTest::Compared { cmps: text_cmps(low.as_bytes(), &bounds), known }
 }
 
 impl Test {
-    fn holds(&self, r: &impl Head, other: Option<&Other>) -> bool {
-        if let Some(o) = other {
-            match self {
-                Test::Text { players, annotators, titles, .. } => {
-                    return titles.contains_id(o.title) || annotators.as_ref().unwrap_or(players).contains_id(o.author);
-                }
-                Test::Event { titles, .. } => return titles.contains_id(o.title),
-                Test::Players(set, Role::Annotator) => return set.contains_id(o.author),
-                // An analysis's date and moves read as a game's (#349).
-                Test::Date { .. } | Test::DateContains(_) | Test::Moves(_) if o.analysis => {}
-                _ => return false,
+    /// Whether it holds for `r`, a guiding text or an analysis, whose own
+    /// fields are `other`.
+    fn holds_for(&self, r: &impl Head, other: &Other) -> bool {
+        match self {
+            Test::Text { players, annotators, titles, .. } => {
+                titles.contains_id(other.title) || annotators.as_ref().unwrap_or(players).contains_id(other.author)
             }
+            Test::Event { titles, .. } => titles.contains_id(other.title),
+            Test::Players(set, Role::Annotator) => set.contains_id(other.author),
+            // An analysis's date and moves read as a game's (#349).
+            Test::Date(_) | Test::Moves(_) if other.analysis => self.holds(r),
+            _ => false,
         }
+    }
+
+    /// Whether it holds for `r`, a game.
+    #[inline]
+    fn holds(&self, r: &impl Head) -> bool {
         match self {
             Test::Text { players, annotators, tournaments, .. } => {
                 tournaments.contains_id(r.tournament())
@@ -384,12 +435,9 @@ impl Test {
             Test::Result(result) => r.result().pgn() == result,
             // The fields as the list shows them (#68).
             Test::Eco(cmps) => r.eco().code_text().is_some_and(|e| cmps.iter().all(|c| c.holds(&e))),
-            Test::Date { cmps, known } => {
-                let d = r.played_date().text();
-                !d[..(*known).min(10)].contains(&b'?') && cmps.iter().all(|c| c.holds(&d))
-            }
-            Test::DateContains(needle) => {
-                std::str::from_utf8(&r.played_date().text()).is_ok_and(|d| d.contains(needle.as_str()))
+            Test::Date(tests) => {
+                let date = r.played_date().text();
+                tests.iter().any(|test| test.holds(&date))
             }
             Test::Round(needle) => {
                 let (round, sub) = r.round();
@@ -416,5 +464,19 @@ impl Test {
             },
             Test::Never => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_may_end_at_the_last_number_there_is() {
+        let end = u64::from(u32::MAX);
+        assert_eq!(batch(1, 10), 1..=10);
+        assert_eq!(batch(5, end), 5..=CHUNK + 4);
+        assert_eq!(batch(end - 9, end), u32::MAX - 9..=u32::MAX);
+        assert_eq!(batch(end, end), u32::MAX..=u32::MAX);
     }
 }

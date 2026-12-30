@@ -89,6 +89,12 @@ pub fn one(cancel: &Cancel) -> Result<Slots, SearchError> {
     acquire(1, cancel, WAIT)
 }
 
+/// How many of `want` workers a pass takes at most, with `workspace` bytes of
+/// buffer each ([`run`]).
+pub fn most(want: usize, workspace: usize) -> usize {
+    want.min((budget() / 2 / workspace.saturating_add(step())).max(1))
+}
+
 /// Workers taken now, for tests and diagnostics.
 pub fn taken() -> usize {
     *lock(&TAKEN)
@@ -163,8 +169,7 @@ pub fn run_waiting<T: Send>(
     wait: Duration,
     task: impl Fn(&Worker<'_>) -> Result<T, SearchError> + Sync,
 ) -> Result<Vec<T>, SearchError> {
-    let fit = (budget() / 2 / workspace.saturating_add(step())).max(1);
-    let mut slots = acquire(want.min(fit), cancel, wait)?;
+    let mut slots = acquire(most(want, workspace), cancel, wait)?;
     let _buffers = loop {
         match Hold::reserve(slots.0.checked_mul(workspace).ok_or(Refused::TooLarge)?) {
             Ok(hold) => break hold,
@@ -668,6 +673,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_pass_takes_no_more_workers_than_the_budget_has_buffers_for() {
+        assert_eq!((most(3, 0), most(3, budget() / 4 - step()), most(3, budget())), (3, 2, 1));
         // Buffers and a step each take at most half the budget: two, not three.
         let got = run(3, budget() / 4 - step(), &Cancel::never(), |w| Ok(w.count));
         assert!(!matches!(got, Err(SearchError::TooLarge)), "two buffers fit half the budget");
