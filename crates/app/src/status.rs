@@ -31,6 +31,8 @@ pub struct DatabaseView {
     /// `unreadable`.
     #[serde(serialize_with = "state_name")]
     pub state: State,
+    /// Why it is `unreadable`, where that is known ([`State::cause`]).
+    pub cause: Option<&'static str>,
     pub records: Option<u32>,
     /// The bytes of its files, while they are kept in the cloud or downloaded.
     pub size: Option<u64>,
@@ -154,6 +156,7 @@ impl View {
                     name: d.name.clone(),
                     format: d.format.to_string(),
                     state: d.state,
+                    cause: d.state.cause(),
                     records: d.records,
                     size: d.size,
                     progress: d.progress.map(|(present, total)| Progress { present, total }),
@@ -204,8 +207,10 @@ impl View {
         self
     }
 
+    /// The databases in `state`, by the name the API gives it: one of a newer
+    /// format is among the unreadable ones.
     fn counting(&self, state: State) -> usize {
-        self.databases.iter().filter(|d| d.state == state).count()
+        self.databases.iter().filter(|d| d.state.name() == state.name()).count()
     }
 
     pub fn tray(&self) -> Tray {
@@ -406,6 +411,7 @@ pub(crate) mod testing {
                     name: format!("Base {i}"),
                     format: "2cbh".into(),
                     state: *s,
+                    cause: s.cause(),
                     records: (*s == State::Ready).then_some(10),
                     size: None,
                     progress: None,
@@ -422,7 +428,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use bridge::catalog::State::{CloudOnly, Downloading, Missing, Opening, Ready, Unreadable, Unsupported};
+    use bridge::catalog::State::{
+        CloudOnly, Downloading, Missing, NewerFormat, Opening, Ready, Unreadable, Unsupported,
+    };
     use bridge::snapshot::Database;
 
     use super::testing::view;
@@ -618,7 +626,7 @@ mod tests {
         let json = serde_json::to_string(&view).unwrap();
         assert_eq!(
             json,
-            r#"{"version":"1.2611.801","port":40000,"problem":null,"databases":[{"id":"0123456789abcdef","name":"Mega","format":"2cbh","state":"ready","records":7,"size":null,"progress":null}],"connected":true,"known":true,"mark":"ready"}"#
+            r#"{"version":"1.2611.801","port":40000,"problem":null,"databases":[{"id":"0123456789abcdef","name":"Mega","format":"2cbh","state":"ready","cause":null,"records":7,"size":null,"progress":null}],"connected":true,"known":true,"mark":"ready"}"#
         );
         let stopped = View::of(&Snapshot { stopped: Some("accept failed".into()), ..snapshot });
         assert_eq!(stopped.problem, Some(Problem::Stopped { reason: "accept failed".into() }));
@@ -634,6 +642,19 @@ mod tests {
         let names: Vec<&str> =
             json["databases"].as_array().unwrap().iter().map(|d| d["state"].as_str().unwrap()).collect();
         assert_eq!(names, ["ready", "opening", "missing", "cloudOnly", "downloading", "unsupported", "unreadable"]);
+    }
+
+    /// A database of a newer format is `unreadable` with its cause beside, and
+    /// counts among the databases that cannot be opened (#418).
+    #[test]
+    fn a_newer_format_is_an_unreadable_database_with_its_cause() {
+        let view = view(&[Unreadable, NewerFormat]);
+        let json = serde_json::to_value(&view).unwrap();
+        let row = |i: usize| (json["databases"][i]["state"].as_str(), json["databases"][i]["cause"].as_str());
+        assert_eq!((row(0), row(1)), ((Some("unreadable"), None), (Some("unreadable"), Some("newerFormat"))));
+        assert_eq!(view.tray(), Tray::Attention);
+        let en = Strings::new(Lang::En);
+        assert_eq!(view.tooltip(&en), "oschess bridge — 2 databases cannot be opened");
     }
 
     /// A view with one database downloading, `present` of `total` bytes.

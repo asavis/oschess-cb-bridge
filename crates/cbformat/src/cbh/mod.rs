@@ -15,7 +15,7 @@ use crate::bytes::{self, Fields};
 use crate::codepage::CodePage;
 use crate::file::{self, DbFile};
 use crate::game::{GameAnnotations, Names, Source};
-use crate::recordfile::{RecordFile, Run, over_limit, span};
+use crate::recordfile::{Known, RecordFile, Run, Stated, over_limit, span};
 use crate::{Error, Result};
 
 pub mod annotations;
@@ -55,6 +55,9 @@ pub const READ: [&str; 8] = [".cbh", ".cbg", ".cba", ".cbp", ".cbt", ".cbc", ".c
 /// not overwrite them either.
 pub const BESIDE: [&str; 13] =
     [".ini", ".ico", ".pgi", ".ckn", ".cko", ".ck1", ".ck2", ".ck3", ".cpn", ".cpo", ".cp1", ".cp2", ".cp3"];
+/// What the reader knows of the format's versions: databases of 1 and 5 were
+/// examined (`docs/format-notes.md`), and none is refused for its number.
+const KNOWN: Known = Known { sizes: &[RECORD_SIZE], latest: 5 };
 /// Largest annotation record read. The largest in the databases examined is
 /// about 45 KB; a record's head may claim up to 4 GiB, which would otherwise
 /// be allocated before the record is found to be damaged.
@@ -111,12 +114,13 @@ impl Database {
             debug_assert!(READ.contains(&ext), "the classic reader opens {ext}, which cbh::READ does not list");
             file::with_extension(&stem, ext)
         };
-        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", |header| {
-            let size = usize::from(header.be_u16::<0x03>());
-            if size != RECORD_SIZE {
-                return Err(Error::Format(format!(".cbh record size {size}, expected 46")));
-            }
-            Ok(size)
+        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, |header| {
+            let (used, size) = (header.be_u16::<0x01>(), header.be_u16::<0x03>());
+            // Stated twice, each time in the bytes in use; the second is 0
+            // in some databases.
+            let (next, again) = (header.be_i32::<0x06>(), header.be_i32::<0x28>());
+            let sound = (0x0a..=size).contains(&used) && (again == 0 || again == next && used >= 0x2c);
+            Stated { size: size.into(), version: header[0x05], next: sound.then_some(next) }
         })?;
         let moves = DbFile::open(with(".cbg"))?;
         let annotations = DbFile::open_optional(with(".cba"))?;

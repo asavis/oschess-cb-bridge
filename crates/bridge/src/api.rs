@@ -211,7 +211,7 @@ pub const FEATURES: [&str; 4] = ["explorerSearch", "fragmentSearch", "analysisGa
 fn status(app: &App) -> Response {
     let entries = app.catalog.entries();
     let states: Vec<State> = Database::all(&entries).iter().map(|d| d.state).collect();
-    let count = |s: State| states.iter().filter(|&&x| x == s).count() as i64;
+    let count = |s: State| states.iter().filter(|x| x.name() == s.name()).count() as i64;
     let dbs = Obj::new()
         .num("ready", count(State::Ready))
         .num("opening", count(State::Opening))
@@ -311,6 +311,9 @@ fn database(d: &Database) -> String {
         .str("format", d.format)
         .str("state", d.state.name())
         .bool("writable", d.writable);
+    if let Some(cause) = d.state.cause() {
+        o = o.str("cause", cause);
+    }
     if let Some(records) = d.records {
         o = o.num("records", records);
     }

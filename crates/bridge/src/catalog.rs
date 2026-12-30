@@ -76,6 +76,10 @@ pub enum State {
     Downloading,
     Unsupported,
     Unreadable,
+    /// Unreadable, and of a format later than the reader knows as far as its
+    /// headers show ([`cbformat::Error::Newer`]). The API names it as
+    /// [`State::Unreadable`], with its [`State::cause`] beside.
+    NewerFormat,
 }
 
 impl State {
@@ -87,8 +91,14 @@ impl State {
             State::CloudOnly => "cloudOnly",
             State::Downloading => "downloading",
             State::Unsupported => "unsupported",
-            State::Unreadable => "unreadable",
+            State::Unreadable | State::NewerFormat => "unreadable",
         }
+    }
+
+    /// Why the database is `unreadable`, where that is known: what the API
+    /// and the windows say beside the state's name.
+    pub fn cause(self) -> Option<&'static str> {
+        (self == State::NewerFormat).then_some("newerFormat")
     }
 }
 
@@ -154,6 +164,9 @@ struct Held {
     /// Set when the database left the list: it is then reported `missing`.
     removed: AtomicBool,
     open: Mutex<Option<Opened>>,
+    /// Why the reader refused the database, as the log has it, until it opens:
+    /// each look at the list tries again, and only a new reason is logged.
+    refused: Mutex<Option<String>>,
     /// The download running or queued.
     running: Mutex<Option<Arc<Progress>>>,
     /// The last download read every file, yet a file kept its cloud-only mark.
@@ -301,6 +314,8 @@ impl Entry {
             _ => generation,
         };
         if let Some(open) = slot.as_ref().filter(|o| o.generation == generation) {
+            // Its files may be back as they were, after a look that refused them.
+            *lock(&self.held.refused) = None;
             return Ok(open.clone());
         }
         let db = match self.format {
@@ -311,11 +326,30 @@ impl Entry {
             },
             // A classic database's single-byte text is read by this
             // computer's code page, as a PGN file's is (#293).
-            _ => Base::open_in(&self.path, crate::pgnindex::system_code_page()).map_err(|_| State::Unreadable)?,
+            _ => match Base::open_in(&self.path, crate::pgnindex::system_code_page()) {
+                Ok(db) => db,
+                Err(e) => return Err(self.refuse(&e)),
+            },
         };
+        *lock(&self.held.refused) = None;
         let open = Opened { db: Arc::new(db), generation, indexes: Indexes::counted(&self.shared.activity) };
         *slot = Some(open.clone());
         Ok(open)
+    }
+
+    /// The state of a database the reader refused with `e`, whose reason goes
+    /// to the log unless it is the one logged last.
+    fn refuse(&self, e: &cbformat::Error) -> State {
+        let why = crate::log::error(e);
+        let mut last = lock(&self.held.refused);
+        if last.as_ref() != Some(&why) {
+            crate::log!("database {} cannot be opened: {why}", self.id);
+            *last = Some(why);
+        }
+        match e {
+            cbformat::Error::Newer(_) => State::NewerFormat,
+            _ => State::Unreadable,
+        }
     }
 
     /// Opens the PGN file at `generation` with the header index a write of

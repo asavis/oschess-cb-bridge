@@ -1,5 +1,6 @@
 //! Classic databases written by the fixture's builder, read back whole.
 
+use cbformat::Error;
 use cbformat::cbh::{Database, needs_wide};
 use cbformat::fixture_cbh::{Builder, Tok, encode, move_record};
 use cbformat::game::{GameResult, RecordKind};
@@ -209,6 +210,66 @@ fn damaged_files_are_refused() {
     let mut cbh = original(".cbh");
     cbh[4] = 47;
     with(".cbh", cbh, &refused);
+    // Whole records longer than the known ones, as many as the header counts,
+    // are a newer format rather than damage (#418).
+    let newer = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Newer(_))));
+    let damaged = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Format(_))));
+    let mut longer = original(".cbh");
+    longer[4] = 48;
+    longer.resize(5 * 48, 0);
+    for version in [1, 6] {
+        longer[5] = version;
+        with(".cbh", longer.clone(), &newer);
+        with(".cbh", longer[..5 * 48 - 1].to_vec(), &damaged);
+        with(".cbh", longer[..4 * 48].to_vec(), &damaged);
+        // The next id is stated twice, the second time perhaps as 0, and the
+        // header states how many of its own bytes are in use.
+        let stated = |used: u16, next: i32, again: i32| {
+            let mut b = longer.clone();
+            b[1..3].copy_from_slice(&used.to_be_bytes());
+            b[6..10].copy_from_slice(&next.to_be_bytes());
+            b[0x28..0x2c].copy_from_slice(&again.to_be_bytes());
+            b
+        };
+        for (used, next, again) in [(44, 5, 5), (44, 5, 0), (36, 5, 0), (48, 5, 5), (10, 5, 0)] {
+            with(".cbh", stated(used, next, again), &newer);
+        }
+        for (next, again) in
+            [(5, 6), (5, 4), (5, -1), (6, 5), (4, 5), (0, 5), (-1, 5), (0, 0), (-1, -1), (6, 6), (4, 0)]
+        {
+            with(".cbh", stated(44, next, again), &damaged);
+        }
+        for (used, again) in [(0, 0), (1, 0), (5, 0), (9, 0), (36, 5), (43, 5), (49, 5), (49, 0), (0xffff, 5)] {
+            with(".cbh", stated(used, 5, again), &damaged);
+        }
+        // The length is not signed; the version is.
+        for size in [0x7fff_u16, 0x8000, 0xffff] {
+            let mut b = stated(44, 1, 1);
+            b[3..5].copy_from_slice(&size.to_be_bytes());
+            b.resize(size.into(), 0);
+            with(".cbh", b.clone(), &newer);
+            b[5] = 0x80;
+            with(".cbh", b, &damaged);
+        }
+    }
+    // A record length too short for the header is damage in a later version
+    // too, and so is an entity file that is; the known length is read.
+    let mut later = original(".cbh");
+    later[5] = 6;
+    for size in [0, 1, 2, 23] {
+        let mut short = later[..46].to_vec();
+        short[4] = size;
+        with(".cbh", short, &damaged);
+    }
+    with(".cbh", later.clone(), &|r| assert_eq!(r.unwrap().format_version(), 6));
+    let known = original(".cbh");
+    std::fs::write(path(".cbh"), later).unwrap();
+    with(".cbp", vec![0; 40], &damaged);
+    std::fs::write(path(".cbh"), known).unwrap();
+    // An error names an entity file by its extension: its name is the user's.
+    let mut cbp = original(".cbp");
+    cbp[8] ^= 1;
+    with(".cbp", cbp, &|r| assert_eq!(r.err().unwrap().to_string(), "format error: .cbp: bad magic"));
     // An entity file with a bad magic number, a tiny record, or missing.
     let mut cbp = original(".cbp");
     cbp[8] ^= 1;

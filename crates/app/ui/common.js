@@ -194,7 +194,7 @@ function stateLine(db) {
         ? t('db.sub.openingOf', { present: bytes(db.progress.present), total: bytes(db.progress.total) })
         : t('db.sub.opening');
     case 'missing': return t('db.sub.missing');
-    case 'unreadable': return t('db.sub.unreadable');
+    case 'unreadable': return t(db.cause === 'newerFormat' ? 'db.sub.newerFormat' : 'db.sub.unreadable');
     case 'unsupported': return t('db.sub.unsupported');
     default: return '';
   }

@@ -98,6 +98,7 @@
   "db.sub.openingOf": "файл PGN: прочитано {present} з {total}",
   "db.sub.unsupported": "цей формат міст поки не читає",
   "db.sub.unreadable": "файли пошкоджені або зайняті іншою програмою",
+  "db.sub.newerFormat": "формат бази новіший, ніж читає ця версія мосту; перевірте оновлення",
   "db.percent": "{n} %",
   "size.mb": "{n} МБ",
   "size.gb": "{n} ГБ",

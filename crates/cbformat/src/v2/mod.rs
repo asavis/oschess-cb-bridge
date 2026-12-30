@@ -32,7 +32,7 @@ pub use window::MoveWindow;
 use crate::bytes::Fields;
 use crate::file::{self, DbFile};
 use crate::game::{GameAnnotations, Names};
-use crate::recordfile::{RecordFile, Run, span};
+use crate::recordfile::{Known, RecordFile, Run, Stated, span};
 
 /// The bytes of a `.2cbh` record the reader uses, which are all of it up to
 /// format version 5. Version 6 keeps every one of them where it was.
@@ -41,6 +41,12 @@ pub const HEADER_RECORD_SIZE: usize = 192;
 /// bytes up to format version 5, and 208 in version 6, which ChessBase '27
 /// writes: 16 more at its end, not read (`docs/format-notes.md`).
 pub const RECORD_SIZES: [usize; 2] = [HEADER_RECORD_SIZE, 208];
+/// The latest format version examined. A later one is not refused for its
+/// number, only for a record length not known, which is then
+/// [`Error::Newer`] rather than damage.
+pub const LATEST_VERSION: u8 = 6;
+/// What the reader knows of the format's versions.
+const KNOWN: Known = Known { sizes: &RECORD_SIZES, latest: LATEST_VERSION };
 
 /// The extensions of the files that make up a database.
 pub const EXTENSIONS: [&str; 6] = [".2cbh", ".2cbg", ".2cba", ".2lid", ".2lgd", ".2lcd"];
@@ -76,12 +82,10 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let stem = file::stem(path.as_ref(), "2cbh");
         let with = |ext: &str| file::with_extension(&stem, ext);
-        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", |header| {
-            let size = usize::from(header.le_u16::<0x0a>());
-            if !RECORD_SIZES.contains(&size) {
-                return Err(Error::Format(format!(".2cbh record size {size}, expected 192 or 208")));
-            }
-            Ok(size)
+        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", &KNOWN, |header| {
+            // The length is signed here, unlike in the classic format.
+            let (size, next) = (header.le_u16::<0x0a>(), header.le_i32::<0x10>());
+            Stated { size: size.into(), version: header[0x0d], next: (size <= i16::MAX as u16).then_some(next) }
         })?;
         let moves = DbFile::open(with(".2cbg"))?;
         let annotations = DbFile::open_optional(with(".2cba"))?;

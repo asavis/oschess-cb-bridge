@@ -1,5 +1,6 @@
 //! Batched reads return exactly what single reads return.
 
+use cbformat::Error;
 use cbformat::fixture::{Builder, TempDb, quiet};
 use cbformat::game::MAX_BATCH_RECORDS;
 use cbformat::movetable::{self, Color, Piece};
@@ -304,4 +305,89 @@ fn a_header_file_of_another_record_length_is_refused() {
     }
     std::fs::write(&path, &whole).unwrap();
     assert_eq!(Database::open(f.base()).unwrap().record_count(), 20);
+}
+
+/// A database the reader cannot open is of a newer format, not damaged, when
+/// its header names a later version or longer records than any known and its
+/// file is made up of such records (#418).
+#[test]
+fn a_later_format_is_told_apart_from_damage() {
+    let error = |f: &TempDb| Database::open(f.base()).err().expect("the database is refused");
+    let newer = |f: &TempDb, expected: &str| match error(f) {
+        Error::Newer(what) => assert!(what.contains(expected), "{what}"),
+        e => panic!("{e}"),
+    };
+    let damaged = |f: &TempDb| assert!(matches!(error(f), Error::Format(_)), "{}", error(f));
+
+    let later = builder(20, 0).format(7, &[0; 32]).write("later-longer");
+    newer(&later, ".2cbh record size 224 in format version 7, expected 192 or 208");
+    newer(&builder(20, 0).format(6, &[0; 32]).write("later-length-alone"), "record size 224 in format version 6");
+    newer(&builder(0, 0).format(7, &[0; 32]).write("later-empty"), "record size 224");
+    newer(&builder(20, 0).format(7, &[0; 8]).write("later-between"), "record size 200");
+    damaged(&builder(20, 0).format(6, &[0; 8]).write("known-between"));
+
+    // Cut short, or with a record length that is no length, it is damaged.
+    let path = later.dir().join("db.2cbh");
+    let whole = std::fs::read(&path).unwrap();
+    for cut in [whole.len() - 1, 225, 223, 191, 0] {
+        std::fs::write(&path, &whole[..cut]).unwrap();
+        damaged(&later);
+    }
+    // 1, 104 and 208 divide a file of one 208-byte record; the two short ones
+    // would not hold the header itself.
+    let empty = builder(0, 0).format(7, &[0; 16]).write("later-one-record");
+    let one = std::fs::read(empty.dir().join("db.2cbh")).unwrap();
+    for (bytes, size) in [(&whole, 0u16), (&one, 1), (&one, 104)] {
+        let mut short = bytes.clone();
+        short[0x0a..0x0c].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, short).unwrap();
+        damaged(&later);
+    }
+    // A file that is not there is neither.
+    std::fs::write(&path, &whole).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(error(&later), Error::Io(..)));
+
+    // A length that makes whole records, but not as many as the header counts
+    // by its next id, is damage: 15 times 208 bytes are 13 times 240.
+    let path = empty.dir().join("db.2cbh");
+    let stated = |version: u8, size: u16, records: usize, next: i32| {
+        let mut bytes = one[..192].to_vec();
+        bytes[0x0a..0x0c].copy_from_slice(&size.to_le_bytes());
+        bytes[0x0d] = version;
+        bytes[0x10..0x14].copy_from_slice(&next.to_le_bytes());
+        bytes.resize(usize::from(size) * (records + 1), 0);
+        std::fs::write(&path, bytes).unwrap();
+    };
+    for (version, size, records) in [(6, 240, 12), (7, 240, 12), (7, 224, 0), (7, 200, 3)] {
+        let next = records as i32 + 1;
+        stated(version, size, records, next);
+        newer(&empty, &format!("record size {size} in format version {version}"));
+        for wrong in [next + 1, next - 1, 0, -1, -next, next | i32::MIN, i32::MAX, 15] {
+            stated(version, size, records, wrong);
+            damaged(&empty);
+        }
+    }
+    // The length and the version are signed.
+    for (version, size, whole) in [(6, 0x7fff, true), (6, 0x8000, false), (6, 0xffff, false)] {
+        stated(version, size, 0, 1);
+        if whole { newer(&empty, "record size 32767") } else { damaged(&empty) }
+    }
+    for (version, whole) in [(0x7f, true), (0x80, false), (0xff, false)] {
+        stated(version, 200, 0, 1);
+        if whole { newer(&empty, "in format version 127") } else { damaged(&empty) }
+    }
+
+    // A later version whose records have a known length is read, and nothing
+    // but the header file makes a database a newer one.
+    for more in [0, 16] {
+        let f = builder(20, 0).format(7, &vec![0; more]).write(&format!("version-7-{more}"));
+        let db = Database::open(f.base()).unwrap();
+        assert_eq!((db.record_count(), db.format_version()), (20, 7));
+        let path = f.dir().join("db.2lid");
+        std::fs::write(&path, [0; 184]).unwrap();
+        damaged(&f);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(error(&f), Error::Io(..)));
+    }
 }
