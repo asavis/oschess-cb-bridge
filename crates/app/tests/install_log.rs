@@ -46,7 +46,7 @@ fn a_failed_install_names_no_folder() {
     let _ = std::fs::remove_dir_all(&top);
     std::fs::create_dir_all(&top).unwrap();
     let absolute = top.join("Sensitive Whole").join("Profile");
-    let mut homes = vec!["SensitiveFolder/Profile", "Sensitive Slash/Profile/", absolute.to_str().unwrap()];
+    let mut homes = vec!["SensitiveFolder/Profile", "Sensitive Slash/Profile/", absolute.to_str().unwrap(), "0", "."];
     if cfg!(unix) {
         // No name on Windows holds a colon.
         homes.push("sub:SensitiveFolder/Profile");
@@ -91,13 +91,15 @@ fn install() {
     let _open = std::fs::File::create(engines.join("stockfish-20").join("open")).unwrap();
 
     let shown = stockfish::install(&data, &build, &Fake, &mut |_| {}).unwrap_err();
-    assert!(shown.contains("Sensitive"), "the user is told which folder: {shown}");
+    let place = engines.join("stockfish-20").display().to_string();
+    assert!(shown.shown.starts_with(&place), "the user is told which folder: {shown:?}");
 
     let raised = RAISED.lock().unwrap().clone();
     assert_eq!(raised.len(), 1, "{raised:?}");
-    let build = Path::new("the data folder").join("engines").join("stockfish-20");
-    let line = format!("Stockfish 20 cannot be installed after its download: {}: ", build.display());
-    assert!(raised[0].starts_with(&line), "{raised:?}");
+    // Whole, with its numbers, also where the data folder's name is one of them.
+    let reason = shown.shown.strip_prefix(&place).unwrap();
+    let line = format!("Stockfish 20 cannot be installed after its download: stockfish-20{reason}");
+    assert_eq!(raised[0], line);
     let text = std::fs::read_to_string(data.join(log::FILE_NAME)).unwrap();
     assert_eq!(text.matches(&line).count(), 1, "{text}");
     let report = Report {

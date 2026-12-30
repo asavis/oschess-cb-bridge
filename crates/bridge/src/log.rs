@@ -8,9 +8,9 @@
 //! does (#83), so that a user can attach the file to an issue as it is. A file
 //! of the bridge's own is named by its fixed name, a database's file by its
 //! extension ([`error`]), and a chess engine by its name or its program's file
-//! name (#432). An error that names a file the caller knows the folder of has
-//! that folder named first ([`naming`]); any other path a line is given is
-//! known by its start and replaced by `<path>` ([`without_paths`]).
+//! name (#432). An error that shows the user a path has a form for the log
+//! beside it, without the path. Any other path a line is given is known by its
+//! start and replaced by `<path>` ([`without_paths`]).
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -242,14 +242,14 @@ fn path_ends(chars: &[char], start: usize, at: usize) -> bool {
     }
 }
 
-/// `text`, such as an error shown to the user, with the path `path` replaced by
-/// `name` wherever it stands. The path is looked for as it is spelled, so it
-/// goes whole where [`without_paths`] cannot know it: a relative one has no
-/// start, as under a relative `OSCHESS_BRIDGE_HOME`, and elsewhere than on
-/// Windows a name may hold any character.
+/// `text`, such as what a tool of Windows said, with the path `path` of a file
+/// or folder of the bridge's own replaced by `name`. The path is looked for as
+/// it is spelled, so it goes whole where [`without_paths`] cannot know it: a
+/// relative one has no start, as under a relative `OSCHESS_BRIDGE_HOME`, and
+/// elsewhere than on Windows a name may hold any character. Not for the data
+/// folder itself: a short name such as `1` stands in any text.
 pub fn naming(path: &Path, name: &str, text: &str) -> String {
-    // Without a separator at its end, which a path joined to it has in any case.
-    text.replace(&path.components().as_path().display().to_string(), name)
+    text.replace(&path.display().to_string(), name)
 }
 
 /// `e` as a line may carry it: an I/O error names its file by the extension
@@ -541,20 +541,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A folder the caller knows goes from the text however it is spelled.
+    /// A folder the caller knows goes from the text however it is spelled, and
+    /// nothing else does.
     #[test]
     fn a_known_folder_is_named() {
-        let spellings =
-            ["Jane/Profile", "Jane/Profile/", "./Jane", "../Jane Doe", "pro:Jane/Settings", "/home/jane", "J"];
-        for spelled in spellings {
-            let folder = Path::new(spelled);
-            for (path, left) in [(folder.join("engines").join("x"), true), (folder.to_path_buf(), false)] {
-                let named = naming(folder, "the data folder", &format!("{}: denied", path.display()));
-                assert!(named.starts_with("the data folder") && named.ends_with(": denied"), "{spelled}: {named}");
-                assert_eq!(named.contains("engines"), left, "{spelled}: {named}");
-                assert!(!named.contains(['J', 'j']), "{spelled}: {named}");
-                assert_eq!(without_paths(&named), named, "nothing more to take out");
-            }
+        for home in
+            ["Jane/Profile", "Jane/Profile/", "./Jane", "../Jane Doe", "pro:Jane/Settings", "/home/jane", "1", "."]
+        {
+            let engines = Path::new(home).join("engines");
+            let said = format!("{}: line 1. (exit code: 21)", engines.join("x-1.zip").display());
+            let named = naming(&engines, "the engines folder", &said);
+            let place = Path::new("the engines folder").join("x-1.zip");
+            assert_eq!(named, format!("{}: line 1. (exit code: 21)", place.display()), "{home}");
+            assert_eq!(without_paths(&named), named, "nothing more to take out");
         }
     }
 

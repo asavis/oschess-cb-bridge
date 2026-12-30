@@ -182,8 +182,8 @@ pub struct Look<'a> {
     pub now: SystemTime,
 }
 
-/// An error as a line of the log says it: one of `bridge.toml` without its
-/// path and the text at fault.
+/// An error as a line of the log says it, without a path or a value of the
+/// settings (#432).
 struct Logged(String);
 
 impl From<String> for Logged {
@@ -195,6 +195,12 @@ impl From<String> for Logged {
 impl From<config::Error> for Logged {
     fn from(e: config::Error) -> Logged {
         Logged(e.logged())
+    }
+}
+
+impl From<stockfish::Error> for Logged {
+    fn from(e: stockfish::Error) -> Logged {
+        Logged(e.logged)
     }
 }
 
@@ -215,8 +221,7 @@ impl Look<'_> {
         wait: impl FnOnce() -> bool,
         probe: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<Outcome, String> {
-        // The builds are in the data folder.
-        self.look(wait, probe).map_err(|Logged(e)| bridge::log::naming(self.data, "the data folder", &e))
+        self.look(wait, probe).map_err(|Logged(e)| e)
     }
 
     fn look(
@@ -237,7 +242,12 @@ impl Look<'_> {
             return Ok(Outcome::Current);
         }
         let version = newest.version.to_string();
-        let install = || stockfish::install(self.data, &newest, self.transport, &mut |_| {});
+        let install = || Ok(stockfish::install(self.data, &newest, self.transport, &mut |_| {})?);
+        // A refusal names the program by its path, and the log by its name.
+        let probe = |exe: &Path| {
+            let name = exe.file_stem().unwrap_or_default().to_string_lossy();
+            probe(exe).map_err(|why| bridge::log::naming(exe, &name, &why))
+        };
         // The option is read again after the wait and, under the preferences'
         // lock held while the choice is saved, after the probe.
         let confirm = || prefs::hold_if(self.data, |p| p.stockfish_auto_update);
@@ -270,10 +280,10 @@ impl Look<'_> {
         });
         let Some(Some((removed, failed))) = removal else { return };
         for version in removed {
-            bridge::log!("Stockfish update: Stockfish {version} removed");
+            bridge::log!("updating Stockfish: Stockfish {version} removed");
         }
         for reason in failed {
-            bridge::log!("Stockfish update: an older build stays for now: {reason}");
+            bridge::log!("updating Stockfish: an older build stays for now: {reason}");
         }
     }
 }
@@ -606,8 +616,8 @@ mod tests {
 
     /// What stops an update is told without a path or a value of the
     /// settings, relative ones included: settings that cannot be read, before
-    /// the update and as it chooses, and a build that cannot take its place
-    /// (#432).
+    /// the update and as it chooses, a build that cannot take its place, and
+    /// one that does not start (#432).
     #[test]
     fn a_failed_look_names_no_path() {
         let dir = folder("Jane Doe");
@@ -638,9 +648,13 @@ mod tests {
         // Windows moves no folder while a file in it is open.
         let _open = std::fs::File::create(dir.join("engines").join("stockfish-20").join("open")).unwrap();
         let stuck = look.run(|| true, |_| Ok(())).unwrap_err();
-        let place = Path::new("the data folder").join("engines").join("stockfish-20");
-        assert!(stuck.starts_with(&format!("{}: ", place.display())), "{stuck}");
+        assert!(stuck.starts_with("stockfish-20: "), "{stuck}");
         drop(_open);
+
+        std::fs::remove_dir_all(dir.join("engines").join("stockfish-20")).unwrap();
+        let refuses = |exe: &Path| Err(format!("The engine {} did not start: denied", exe.display()));
+        let refused = look.run(|| true, refuses).unwrap_err();
+        assert!(!refused.contains("Jane") && refused.ends_with(" did not start: denied"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

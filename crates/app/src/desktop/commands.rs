@@ -233,6 +233,7 @@ pub async fn install_stockfish(app: AppHandle, window: WebviewWindow) -> Answer<
             stockfish::install(&data, &build, &stockfish::System, &mut |progress| {
                 let _ = window.emit_to(label.as_str(), "stockfish-progress", InstallProgress::from(progress));
             })
+            .map_err(String::from)
         };
         CHOICES.install(&config_path, install, |exe| engine::probe(exe).map(drop)).map(drop)
     })

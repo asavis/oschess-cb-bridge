@@ -47,7 +47,7 @@ pub fn start(app: &AppHandle) {
 pub fn look_now(app: &AppHandle) {
     let app = app.clone();
     if let Err(e) = std::thread::Builder::new().name("stockfish-update-now".into()).spawn(move || look(&app)) {
-        bridge::fault!("Stockfish update: no worker thread: {e}");
+        bridge::fault!("updating Stockfish: no worker thread: {e}");
     }
 }
 
@@ -81,7 +81,7 @@ fn look(app: &AppHandle) {
     }
     match outcome {
         Ok(Outcome::Updated(version)) => {
-            bridge::log!("Stockfish update: Stockfish {version} installed and chosen");
+            bridge::log!("updating Stockfish: Stockfish {version} installed and chosen");
             let strings = &shared.strings;
             notify(
                 app,
@@ -90,11 +90,11 @@ fn look(app: &AppHandle) {
             );
         }
         Ok(Outcome::Kept(version)) => {
-            bridge::log!("Stockfish update: Stockfish {version} installed; another engine was chosen meanwhile");
+            bridge::log!("updating Stockfish: Stockfish {version} installed; another engine was chosen meanwhile");
         }
         Ok(Outcome::Withdrawn(version)) => {
             bridge::log!(
-                "Stockfish update: Stockfish {version} installed; the update was turned off before the switch"
+                "updating Stockfish: Stockfish {version} installed; the update was turned off before the switch"
             );
         }
         Ok(Outcome::Off | Outcome::Current | Outcome::NotOurs) => {}

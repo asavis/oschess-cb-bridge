@@ -167,6 +167,37 @@ pub enum Progress {
     Unpacking,
 }
 
+/// Why a build was not installed, as the user is shown it and as a line of the
+/// log says it: without the path of the bridge's folder (#432).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub shown: String,
+    pub logged: String,
+}
+
+impl Error {
+    /// What a tool that worked in the folder `engines` said.
+    fn of_tool(engines: &Path, shown: String) -> Error {
+        Error { logged: crate::log::naming(engines, ENGINES, &shown), shown }
+    }
+}
+
+/// An error that names no path.
+impl From<String> for Error {
+    fn from(message: String) -> Error {
+        Error { shown: message.clone(), logged: message }
+    }
+}
+
+impl From<Error> for String {
+    fn from(e: Error) -> String {
+        e.shown
+    }
+}
+
+/// The folder of the installed builds, as the log names it.
+const ENGINES: &str = "the engines folder";
+
 /// How the files arrive: the system's own tools on Windows, stand-ins in tests.
 pub trait Transport: Sync {
     /// Downloads `url` to `to`, refusing more than `max_size` bytes.
@@ -263,15 +294,15 @@ pub fn install(
     build: &Build,
     transport: &dyn Transport,
     progress: &mut (dyn FnMut(Progress) + Send),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Error> {
     if is_installed(data, build) {
         return Ok(build.installed(data));
     }
     let engines = data.join("engines");
     std::fs::create_dir_all(&engines).map_err(|e| {
         // The bridge's own folder, before any download: no network failure (#342).
-        crate::fault!("the engines folder cannot be made: {e}");
-        format!("{}: {e}", engines.display())
+        crate::fault!("{ENGINES} cannot be made: {e}");
+        Error { shown: format!("{}: {e}", engines.display()), logged: format!("{ENGINES}: {e}") }
     })?;
     let zip = engines.join(format!(".download-{}", build.asset));
     let staging = engines.join(format!(".unpack-stockfish-{}", build.version));
@@ -281,13 +312,12 @@ pub fn install(
     };
     clean();
     let result = (|| {
-        download_with_progress(transport, build, &zip, progress)?;
+        download_with_progress(transport, build, &zip, progress).map_err(|e| Error::of_tool(&engines, e))?;
         // A download can fail with the network; what follows should not, so
         // its failure is reported (#342).
         let installed = check_and_commit(data, build, transport, &zip, &staging, progress);
         if let Err(e) = &installed {
-            let e = crate::log::naming(data, "the data folder", e);
-            crate::fault!("Stockfish {} cannot be installed after its download: {e}", build.version);
+            crate::fault!("Stockfish {} cannot be installed after its download: {}", build.version, e.logged);
         }
         installed
     })();
@@ -304,28 +334,31 @@ fn check_and_commit(
     zip: &Path,
     staging: &Path,
     progress: &mut (dyn FnMut(Progress) + Send),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Error> {
     progress(Progress::Checking);
     // The length first: a wrong one is refused before any hashing.
     let size = std::fs::metadata(zip).map_err(|e| e.to_string())?.len();
     if size != build.size {
-        return Err(format!("The download does not match the pinned build: {size} bytes, expected {}", build.size));
+        let expected = build.size;
+        return Err(format!("The download does not match the pinned build: {size} bytes, expected {expected}").into());
     }
     let digest = sha256::hex(&sha256::file(zip).map_err(|e| e.to_string())?);
     if digest != *build.sha256 {
         return Err(format!(
             "The download does not match the pinned build: SHA-256 {digest}, expected {}",
             build.sha256
-        ));
+        )
+        .into());
     }
     progress(Progress::Unpacking);
     std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
     let members = [format!("stockfish/{}", build.exe), format!("stockfish/{LICENCE}")];
-    transport.extract(zip, &members, staging)?;
+    let engines = data.join("engines");
+    transport.extract(zip, &members, staging).map_err(|e| Error::of_tool(&engines, e))?;
     // Both files are there before anything is installed.
     for name in [build.exe, LICENCE] {
         if !staging.join("stockfish").join(name).is_file() {
-            return Err(format!("The archive has no stockfish/{name}"));
+            return Err(format!("The archive has no stockfish/{name}").into());
         }
     }
     commit(&staging.join("stockfish"), &build.dir(data))?;
@@ -336,19 +369,20 @@ fn check_and_commit(
 /// reader sees the old folder or the complete new one. A folder already at
 /// `dir`, a partial earlier installation, is moved aside first and restored
 /// if the new one cannot take its place; it is removed only after that.
-fn commit(from: &Path, dir: &Path) -> Result<(), String> {
+fn commit(from: &Path, dir: &Path) -> Result<(), Error> {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("stockfish");
     let aside = dir.with_file_name(format!(".previous-{name}"));
     let _ = std::fs::remove_dir_all(&aside);
+    let error = |e: std::io::Error| Error { shown: format!("{}: {e}", dir.display()), logged: format!("{name}: {e}") };
     let had = dir.exists();
     if had {
-        std::fs::rename(dir, &aside).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::rename(dir, &aside).map_err(error)?;
     }
     if let Err(e) = std::fs::rename(from, dir) {
         if had {
             let _ = std::fs::rename(&aside, dir);
         }
-        return Err(format!("{}: {e}", dir.display()));
+        return Err(error(e));
     }
     if had {
         let _ = std::fs::remove_dir_all(&aside);
@@ -443,7 +477,7 @@ impl Transport for System {
             .arg(url);
         run_coded(curl, "curl.exe", "The download failed", QUIET).map(drop).map_err(|(code, why)| {
             if refused_by_curl(code) {
-                let why = crate::log::naming(&to, "its file", &why);
+                let why = crate::log::naming(to.parent().unwrap_or(&to), ENGINES, &why);
                 crate::fault!("curl refused the Stockfish download: {why}");
             }
             why
@@ -582,7 +616,7 @@ mod tests {
         std::fs::write(dir.join("engines"), b"a file where the folder goes").unwrap();
         crate::log::testing::faults();
         let transport = fake(b"hello world");
-        let error = install(&dir, &TEST_BUILD, &transport, &mut |_| {}).unwrap_err();
+        let error = install(&dir, &TEST_BUILD, &transport, &mut |_| {}).unwrap_err().logged;
         assert!(transport.asked.lock().unwrap().is_empty(), "nothing is downloaded: {error}");
         let raised = crate::log::testing::faults();
         assert!(raised.iter().any(|f| f.2.starts_with("the engines folder cannot be made: ")), "{raised:?}");
@@ -605,7 +639,7 @@ mod tests {
         let dir = data("tampered");
         crate::log::testing::faults();
         for archive in [&b"hello World"[..], b"hello world!"] {
-            let error = install(&dir, &TEST_BUILD, &fake(archive), &mut |_| {}).unwrap_err();
+            let error = install(&dir, &TEST_BUILD, &fake(archive), &mut |_| {}).unwrap_err().logged;
             assert!(error.contains("does not match"), "{error}");
             let raised = crate::log::testing::faults();
             assert!(raised.iter().any(|f| f.2.ends_with(&format!("cannot be installed after its download: {error}"))));
@@ -629,7 +663,7 @@ mod tests {
         let folder = TEST_BUILD.dir(&dir);
         std::fs::remove_file(folder.join(LICENCE)).unwrap();
         std::fs::write(folder.join("marker"), b"mine").unwrap();
-        let error = install(&dir, &TEST_BUILD, &fake(b"hello World"), &mut |_| {}).unwrap_err();
+        let error = install(&dir, &TEST_BUILD, &fake(b"hello World"), &mut |_| {}).unwrap_err().logged;
         assert!(error.contains("SHA-256"), "{error}");
         assert_eq!(std::fs::read(folder.join("marker")).unwrap(), b"mine", "the earlier folder is untouched");
         assert!(folder.join("stockfish-test.exe").is_file());
@@ -642,7 +676,7 @@ mod tests {
     #[test]
     fn refuses_a_wrong_length_before_hashing() {
         let dir = data("length");
-        let error = install(&dir, &TEST_BUILD, &fake(b"hello world, longer"), &mut |_| {}).unwrap_err();
+        let error = install(&dir, &TEST_BUILD, &fake(b"hello world, longer"), &mut |_| {}).unwrap_err().logged;
         assert!(error.contains("19 bytes, expected 11"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -652,13 +686,13 @@ mod tests {
         let dir = data("empty");
         let mut empty = fake(b"hello world");
         empty.files.clear();
-        let error = install(&dir, &TEST_BUILD, &empty, &mut |_| {}).unwrap_err();
+        let error = install(&dir, &TEST_BUILD, &empty, &mut |_| {}).unwrap_err().logged;
         assert!(error.contains("no stockfish/stockfish-test.exe"), "{error}");
         assert!(!TEST_BUILD.dir(&dir).exists(), "no empty engine folder is left");
         // The engine without its licence is not installed either.
         let mut half = fake(b"hello world");
         half.files.retain(|(name, _)| !name.ends_with(LICENCE));
-        let error = install(&dir, &TEST_BUILD, &half, &mut |_| {}).unwrap_err();
+        let error = install(&dir, &TEST_BUILD, &half, &mut |_| {}).unwrap_err().logged;
         assert!(error.contains(LICENCE), "{error}");
         assert!(!TEST_BUILD.dir(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);

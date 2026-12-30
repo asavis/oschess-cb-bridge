@@ -95,11 +95,12 @@ impl Choices {
     /// answering `None`; what it answers otherwise is held while the choice
     /// is saved, such as the preferences' lock ([`crate::prefs::hold_if`]),
     /// so that a probe of seconds cannot outlast a reason to give up. The
-    /// error `E` takes that of `bridge.toml` whole, for a caller that logs it.
+    /// error `E` takes those of the installation and of `bridge.toml` whole,
+    /// for a caller that logs them.
     pub fn update<G, E: From<String> + From<config::Error>>(
         &self,
         config_path: &Path,
-        install: impl FnOnce() -> Result<PathBuf, String>,
+        install: impl FnOnce() -> Result<PathBuf, E>,
         wait: impl FnOnce() -> bool,
         probe: impl FnOnce(&Path) -> Result<(), String>,
         confirm: impl FnOnce() -> Option<G>,

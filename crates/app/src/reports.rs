@@ -429,27 +429,20 @@ pub fn deliver(
 /// The most of the log's end [`log_tail`] reads.
 const LOG_TAIL_BYTES: u64 = 64 << 10;
 
-/// Whether an older version wrote `line` with a path or a value of the
-/// settings in it (#432). [`clean`] knows a path by its start, which a
-/// relative one lacks, so the whole line is left out. These are the words of
-/// the versions up to 1.2612.3001: a line of today says none of them.
-fn may_hold_a_path(line: &str) -> bool {
-    let failed_update = line
-        .split_once(" Stockfish update: ")
-        .is_some_and(|(_, said)| !["Stockfish ", "an older build ", "no worker "].iter().any(|s| said.starts_with(s)));
-    failed_update
-        || [
-            " left by a write that did not end",
-            " was downloaded and not installed: ",
-            " the Stockfish download was refused: ",
-        ]
-        .iter()
-        .any(|words| line.contains(words))
-}
+/// How the versions up to 1.2612.3001 worded the lines that could hold a path
+/// or a value of the settings (#432). [`clean`] knows a path by its start,
+/// which a relative one lacks, so no such line goes with a report. A line of
+/// today says none of these words.
+const OLDER_WITH_PATHS: [&str; 4] = [
+    " left by a write that did not end",
+    " was downloaded and not installed: ",
+    " the Stockfish download was refused: ",
+    " Stockfish update: ",
+];
 
 /// The last lines of the log at `path`, oldest first: from at most its last
-/// 64 KiB, without the line that cut runs through and those that
-/// [`may_hold_a_path`]. None when it cannot be read.
+/// 64 KiB, without the line that cut runs through and those worded as in
+/// [`OLDER_WITH_PATHS`]. None when it cannot be read.
 pub fn log_tail(path: &Path) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
@@ -462,7 +455,7 @@ pub fn log_tail(path: &Path) -> Vec<String> {
     if from > 0 && !lines.is_empty() {
         lines.remove(0);
     }
-    lines.retain(|line| !may_hold_a_path(line));
+    lines.retain(|line| !OLDER_WITH_PATHS.iter().any(|words| line.contains(words)));
     lines
 }
 
@@ -773,15 +766,16 @@ mod tests {
             r"T1 Stockfish 21 was downloaded and not installed: MarkerTree (1)/Profile\engines\stockfish-21: denied",
             r"T1 Stockfish update: MarkerTree (1)/Profile\engines\stockfish-21: denied",
             r"T1 Stockfish update: bridge.toml: line 1: not a value: \MarkerTree\PrivateEngine.exe",
+            r"T1 Stockfish update: Stockfish Portable\bridge.toml: line 1: not a value: MarkerFolder\PrivateEngine.exe",
             r"T1 the Stockfish download was refused: The download failed (exit code: 23): MarkerTree\x.zip",
         ];
         let kept = [
             "T1 the bridge 1.2612.3001 starts on port 39581",
-            "T1 Stockfish update: Stockfish 21 installed and chosen",
-            "T1 Stockfish update: an older build stays for now: stockfish-19: denied",
-            r"T2 Stockfish 21 cannot be installed after its download: the data folder\engines\stockfish-21: denied",
+            "T2 updating Stockfish: Stockfish 21 installed and chosen",
+            "T2 updating Stockfish: an older build stays for now: stockfish-19: denied",
+            "T2 Stockfish 21 cannot be installed after its download: stockfish-21: denied",
             "T2 Stockfish is not updated: bridge.toml: line 1: not a value",
-            "T2 curl refused the Stockfish download: its file: denied",
+            "T2 curl refused the Stockfish download: The download failed (exit code: 23)",
             "T2 removed what a write that did not end left beside database 0123456789abcdef",
         ];
         std::fs::write(&log, [&old[..], &kept[..]].concat().join("\r\n")).unwrap();
