@@ -3,8 +3,9 @@
 The bridge collects no information about you, and about your databases and your
 computer only what a failure report below holds.
 
-It opens ChessBase databases read-only. It changes a PGN file only when a game
-in it is added, replaced or deleted, as you do in oschess.
+It opens ChessBase databases read-only. It changes a PGN file only when oschess,
+or another program that has the pairing code, adds, replaces or deletes a game
+in it.
 
 It serves your databases only to programs on the same computer, over the
 loopback addresses `127.0.0.1` and `::1`, and only to one that has the pairing
@@ -53,7 +54,9 @@ your internet address.
     code. The message about a window that did not open shows the report's own
     code, to quote to oschess.
   - It waits in the `reports` folder of the data folder until it goes, at most
-    20 of them. The same failure goes at most once a day.
+    20 of them, so several can go together once there is a network. Of the same
+    failure, each version of the bridge makes one report a day (by UTC) at most.
+    Those you send yourself are not counted.
 
 Opening a database kept only in the cloud makes Windows download its files from
 your cloud storage, as in any program; the bridge itself connects nowhere for

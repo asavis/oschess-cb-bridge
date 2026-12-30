@@ -28,8 +28,9 @@ the versions before it:
 | Classic | `.cbh`, `.cbg`, `.cba`, … | ChessBase before 17 |
 | PGN | `.pgn` | any program |
 
-ChessBase databases are only read, never changed. A PGN file changes only when
-you add a game to it, or replace or delete one of its games, in oschess.
+ChessBase databases are only read, never changed. The bridge changes a PGN file
+only when oschess, or another program that has the pairing code, adds, replaces
+or deletes a game in it.
 
 ## Install
 
