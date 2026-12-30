@@ -11,12 +11,15 @@ Post one top-level pull request comment whose entire body is the line
 `CB-REVIEW-REQUESTED <full 40-character head SHA>` immediately before each
 launch. It records the round; it is not a verdict.
 
-A Claude-authored change is reviewed by Codex, its newest model, and a
-Codex-authored one by Claude `sonnet`, both at effort `high`, from a worktree
-checked out at the exact head and through `scripts/target_slot.py`, which gives
-the review one shared target folder. The prompt names the model. The launch
-commands are kept on the development host
-(`~/.local/share/oschess/bridge-lane/review-launch.md`), not in this repository.
+A Claude-authored change is reviewed by Codex and a Codex-authored one by
+Claude `sonnet`, both at effort `high`, from a worktree checked out at the
+exact head and through `scripts/target_slot.py`, which gives the review one
+shared target folder. The first five rounds of a pull request run on Codex's
+newest Astra model, and every later one on the usual reviewer model, which is
+set on the development host. A round is a verdict posted on the pull request,
+whatever it says. The prompt names the model. The launch commands are kept on
+the development host (`~/.local/share/oschess/bridge-lane/review-launch.md`),
+not in this repository.
 
 ## The prompt
 
