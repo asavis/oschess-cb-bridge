@@ -47,9 +47,9 @@ impl Position for Found {
     }
 }
 
-/// A search beside a position that no game reaches is answered wherever there
-/// is room for the position's set, and the set kept of a search gives way to
-/// finding the position's games (#422).
+/// A search beside a position is answered wherever there is room for the
+/// position's set, and one worker's buffer where the position has games to
+/// test, and the set kept of a search gives way to finding them (#422).
 #[allow(clippy::reversed_empty_ranges)]
 fn a_search_in_a_position_needs_no_room_for_more_than_it_answers() {
     const RECORDS: u32 = 1_000_000;
@@ -73,13 +73,20 @@ fn a_search_in_a_position_needs_no_room_for_more_than_it_answers() {
     assert_eq!(ask("moves:0..", &absent).unwrap(), (0, 0));
     drop(taken);
 
+    let one = |games, room, scans| Found { games, records: RECORDS, room, scans };
+    let taken = Hold::reserve(budget() - held() - SET - BATCH_BYTES - 1024).unwrap();
+    for (games, scans) in [(1..=40, false), (1..=41, true)] {
+        let count = u64::from(*games.end());
+        assert_eq!(ask("moves:7", &one(games, 0, scans)).unwrap(), (0, count), "scans {scans}");
+    }
+    drop(taken);
+
     // The set of the search is kept, and then there is no room to find the
     // position's games beside it.
-    let one = |games, room| Found { games, records: RECORDS, room, scans: true };
-    assert_eq!(ask("moves:7", &one(1..=50, 0)).unwrap(), (0, 50));
+    assert_eq!(search::matching(&db, &idx, "moves:7").unwrap().unwrap().count(), 0);
     let free = BATCH_BYTES + 3 * SET;
     let taken = Hold::reserve(budget() - held() - free).unwrap();
-    assert_eq!(ask("moves:7", &one(1..=60, free - SET / 2)).unwrap(), (0, 60));
+    assert_eq!(ask("moves:7", &one(1..=60, free - SET / 2, true)).unwrap(), (0, 60));
     drop(taken);
 }
 

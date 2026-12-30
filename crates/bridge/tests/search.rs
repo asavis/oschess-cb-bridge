@@ -251,11 +251,19 @@ fn a_position_reads_only_the_records_it_must() {
     let fifths = |moves| moves % 5 >= 3;
     let q = format!("moves:{}", (0..100).filter(|m| m % 5 >= 3).map(|m| m.to_string()).collect::<Vec<_>>().join(","));
     assert_eq!(reads(&q, fifths, (1, 1000), true), BLOCK, "a kind that repeats");
-    // Without the rows, the database's own records are read, a batch each.
+    // Without the rows, the database's own records are read, a batch each, and
+    // no sample of them tells a narrow search.
     let plain = Indexes::default();
-    let (found, all) = in_position(&db, &plain, "moves:7", &Found::of(&[107, 108]));
-    assert_eq!((found.as_slice(), all), (&[107][..], 2));
-    assert!((1..=u64::from(BLOCK)).contains(&plain.scanned()), "{} records read", plain.scanned());
+    for scans in [false, true] {
+        let before = plain.scanned();
+        let games = [107, 108, 109 + u32::from(scans)];
+        let (found, all) = in_position(&db, &plain, "moves:7", &Found { scans, ..Found::of(&games) });
+        assert_eq!((found.as_slice(), all), (&[107][..], 3));
+        assert!((1..=u64::from(BLOCK)).contains(&(plain.scanned() - before)), "scans {scans}");
+    }
+    // Games past the records read, as of a file cut short, are not selected.
+    let (found, all) = in_position(&db, &plain, "moves:7,55", &Found::of(&[7, 8, ALL + 100, ALL + 107]));
+    assert_eq!((found.as_slice(), all), (&[7][..], 4));
 }
 
 /// [`unbusy`] asks a call again while it answers `WorkersBusy`, returns the

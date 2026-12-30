@@ -1,7 +1,7 @@
 //! Parallel passes over a database's header records, and the compiled search
 //! predicate they evaluate.
 
-use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbformat::game::{ROUND_TEXT_BYTES, RecordKind, TimeControl, round_text};
@@ -39,9 +39,15 @@ pub trait Visit<T>: Sync {
     fn visit(&self, acc: &mut T, r: &impl Head) -> Result<(), SearchError>;
 
     /// Whether a pass has to read the records `numbers`, a batch of them.
-    fn reads(&self, _numbers: Range<u32>) -> bool {
+    fn reads(&self, _numbers: RangeInclusive<u32>) -> bool {
         true
     }
+}
+
+/// The records that a worker reads at once from `first` on, `last` its last:
+/// as an inclusive range, whose end may be the last number there is.
+fn batch(first: u64, last: u64) -> RangeInclusive<u32> {
+    first as u32..=last.min(first + u64::from(CHUNK) - 1) as u32
 }
 
 /// Visits every record, but for the batches that `visit` needs no record of
@@ -78,8 +84,9 @@ pub fn scan<S: Store, T: Send>(
             if w.stopped() || ctl.cancel.is_cancelled() {
                 return Err(SearchError::Superseded);
             }
-            let batch = (last - next + 1).min(u64::from(CHUNK)) as usize;
-            if !visit.reads(next as u32..next as u32 + batch as u32) {
+            let numbers = batch(next, last);
+            let batch = numbers.clone().count();
+            if !visit.reads(numbers) {
                 next += batch as u64;
                 continue;
             }
@@ -118,7 +125,7 @@ fn scan_heads<S: Store, T: Send>(
                 return Err(SearchError::Superseded);
             }
             let number = block * CHUNK + 1;
-            if !visit.reads(number..number.saturating_add(CHUNK)) {
+            if !visit.reads(batch(u64::from(number), u64::from(heads.records))) {
                 continue;
             }
             let read = match heads.read_block(block, &mut buf) {
@@ -457,5 +464,19 @@ impl Test {
             },
             Test::Never => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_may_end_at_the_last_number_there_is() {
+        let end = u64::from(u32::MAX);
+        assert_eq!(batch(1, 10), 1..=10);
+        assert_eq!(batch(5, end), 5..=CHUNK + 4);
+        assert_eq!(batch(end - 9, end), u32::MAX - 9..=u32::MAX);
+        assert_eq!(batch(end, end), u32::MAX..=u32::MAX);
     }
 }

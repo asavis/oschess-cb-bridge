@@ -681,18 +681,23 @@ latest searches, so the next windows of the same position, sort and `q` are
 read from it, in about 2 ms.
 
 With `q`, a list uses the set of the records it selects where one is kept, and
-then reads none of the database's headers (#422). The explorer keeps one for
-each of the latest searches. A list makes one only for a `q` with a single
-value in each term that selects few games, one player's for example, by a
-sample of 256 records, and only in a position that more than twelve games reach
-within its first 20 plies. While the set holds at most one record in 32, those
-plies are not replayed for every game that can reach such a position: only the
-selected games are, from their start until they reach it. The games that may
-first reach it beyond ply 20 are still replayed, for `position.games`.
+then needs no pass over the database's headers to evaluate `q` (#422). A sort
+order not built yet still takes a pass, and the rows of the answer are read as
+ever. The explorer keeps a set for each of the latest searches. A list makes
+one only for a `q` with a single value in each term that selects few games, one
+player's for example, and only in a position that more than twelve games reach
+within its first 20 plies. A sample of 256 records tells whether they are few.
+It is read once from the copy of the headers that the bridge keeps for a
+database of 65,536 records or more: without that copy a list makes no set.
 
-Without a set, the position's games are found as they are without `q`, and
-tested by a pass that reads only the blocks of 16,384 headers that hold some of
-them.
+While the set holds at most one record in 32, the first 20 plies are not
+replayed for every game that can reach such a position: only the selected games
+are, from their start until they reach it. The games that may first reach it
+beyond ply 20 are still replayed, for `position.games`.
+
+Without a set, the position's games are found as they are without `q`, and `q`
+is evaluated by a pass that reads only the blocks of 16,384 headers that hold
+some of them.
 
 On 4,000,000 generated games, a first window of a player's games in a position
 took 0.3-2.4 ms with the set kept, and 3.4-13 ms before.

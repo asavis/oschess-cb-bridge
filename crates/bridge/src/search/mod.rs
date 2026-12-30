@@ -17,13 +17,13 @@ mod sort;
 mod suggest;
 pub mod workers;
 
-pub use members::{Adding, Members, Position};
+pub use members::{Members, Position, WordMarks};
 pub use names::FILES_READ as NAME_FILES_READ;
 pub use scan::BATCH_BYTES;
 pub use suggest::{SuggestField, Suggestion, suggest};
 
 use std::collections::{HashMap, VecDeque};
-use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -497,7 +497,7 @@ fn games_among<S: Store>(
     };
     let quick = query.terms.iter().all(|term| term.values.len() == 1);
     with_matcher(db, idx, ctl, query, |matcher| {
-        if found.is_none() && quick && selects_few(db, ctl.heads, matcher)? {
+        if found.is_none() && quick && selects_few(ctl.heads, matcher) {
             match kept(db, idx, ctl, matcher, key).and_then(|set| games_in(&set, position, ctl.cancel)) {
                 Err(SearchError::Busy) => {}
                 done => return done,
@@ -505,7 +505,7 @@ fn games_among<S: Store>(
         }
         let members = found.map_or_else(|| position.games(ctl.cancel), Ok)?;
         let games = members.count();
-        Ok((marked(db, ctl, matcher, Some(&members))?, games))
+        Ok((narrowed(db, ctl, matcher, members, games)?, games))
     })
 }
 
@@ -521,26 +521,56 @@ fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(
 }
 
 /// Whether the search of `matcher` seems to select at most one record in 32,
-/// by the sample of the database's records. A wrong guess costs time alone.
-fn selects_few<S: Store>(
-    db: &S,
-    heads: Option<&heads::Heads>,
-    matcher: &scan::Matcher<'_>,
-) -> Result<bool, SearchError> {
+/// by the sample of the heads file. A wrong guess costs time alone. Without
+/// the file, which small databases never get, it says no: to read as many of
+/// the database's own records one by one can take longer than a set saves.
+fn selects_few(heads: Option<&heads::Heads>, matcher: &scan::Matcher<'_>) -> bool {
+    let Some(heads) = heads.filter(|h| h.usable()) else { return false };
     let (mut tested, mut found) = (0, 0);
-    let mut count = |matches: bool| {
+    for r in heads.sample() {
         tested += 1;
-        found += u32::from(matches);
-    };
-    match heads {
-        Some(heads) => heads.sample().for_each(|r| count(matcher.matches(&r))),
-        None => {
-            for n in heads::sampled(db.record_count()) {
-                count(matcher.matches(&db.record(n)?));
+        found += u32::from(matcher.matches(&r));
+    }
+    tested > 0 && found * 32 <= tested
+}
+
+/// The records of `members`, `count` of them, that `matcher` matches: those
+/// it does not are taken out, by one pass over the blocks that hold some.
+fn narrowed<S: Store>(
+    db: &S,
+    ctl: &Control<'_>,
+    matcher: &scan::Matcher<'_>,
+    members: Members,
+    count: u64,
+) -> Result<Members, SearchError> {
+    let seen = scan::scan(db, ctl, |_| Ok((WordMarks::removing(&members), 0)), &Narrowing(matcher, &members), |_| {})?;
+    let seen: u64 = seen.into_iter().map(|(_, seen)| seen).sum();
+    if seen == count {
+        return Ok(members);
+    }
+    // Some are not among the records read, of a file cut short meanwhile, and
+    // were not tested.
+    marked(db, ctl, matcher, Some(&members))
+}
+
+/// Takes the records a query does not match out of a set, and counts those of
+/// the set it tested.
+struct Narrowing<'m, 'a>(&'m scan::Matcher<'a>, &'m Members);
+
+impl<'s> scan::Visit<(WordMarks<'s>, u64)> for Narrowing<'_, '_> {
+    fn visit(&self, (removing, seen): &mut (WordMarks<'s>, u64), r: &impl Head) -> Result<(), SearchError> {
+        if self.1.contains(r.id()) {
+            *seen += 1;
+            if !self.0.matches(r) {
+                removing.mark(r.id());
             }
         }
+        Ok(())
     }
-    Ok(tested > 0 && found * 32 <= tested)
+
+    fn reads(&self, numbers: RangeInclusive<u32>) -> bool {
+        self.1.any_near(numbers)
+    }
 }
 
 /// Numbers of a set or of a sort order that a worker passes at a time.
@@ -765,24 +795,19 @@ fn marked<S: Store>(
     among: Option<&Members>,
 ) -> Result<Members, SearchError> {
     let set = Members::new(db.record_count() as usize + 1)?;
-    scan::scan(db, ctl, |_| Ok(Adding::to(&set)), &Marking(matcher, among), |_| {})?;
+    scan::scan(db, ctl, |_| Ok(WordMarks::adding(&set)), &Marking(matcher, among), |_| {})?;
     Ok(set)
 }
 
-/// Marks the records a query matches in a set, of those in another when given:
-/// then only the blocks of records that hold some of these are read.
+/// WordMarks the records a query matches in a set, of those in another when given.
 struct Marking<'m, 'a>(&'m scan::Matcher<'a>, Option<&'m Members>);
 
-impl<'s> scan::Visit<Adding<'s>> for Marking<'_, '_> {
-    fn visit(&self, marks: &mut Adding<'s>, r: &impl Head) -> Result<(), SearchError> {
+impl<'s> scan::Visit<WordMarks<'s>> for Marking<'_, '_> {
+    fn visit(&self, marks: &mut WordMarks<'s>, r: &impl Head) -> Result<(), SearchError> {
         if self.1.is_none_or(|among| among.contains(r.id())) && self.0.matches(r) {
-            marks.add(r.id());
+            marks.mark(r.id());
         }
         Ok(())
-    }
-
-    fn reads(&self, numbers: Range<u32>) -> bool {
-        self.1.is_none_or(|among| among.any_near(numbers))
     }
 }
 

@@ -1,7 +1,7 @@
 //! The games of a position that a list is narrowed to (#148): one bit a
 //! record, which the workers that find them set at once, held in the budget.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::SearchError;
@@ -73,13 +73,18 @@ impl Members {
         }
     }
 
+    /// Takes out the numbers `64 * word + i` of the bits `i` set in `bits`.
+    fn remove_bits(&self, word: usize, bits: u64) {
+        if let Some(w) = self.words.get(word) {
+            w.fetch_and(!bits, Ordering::Relaxed);
+        }
+    }
+
     /// Whether the set holds any of `numbers`, or a number in the word of one
     /// of them.
-    pub fn any_near(&self, numbers: Range<u32>) -> bool {
-        let words = numbers.start as usize / 64..(numbers.end as usize).div_ceil(64);
-        self.words
-            .get(words.start..words.end.min(self.words.len()))
-            .is_some_and(|near| near.iter().any(|w| w.load(Ordering::Relaxed) != 0))
+    pub fn any_near(&self, numbers: RangeInclusive<u32>) -> bool {
+        let words = *numbers.start() as usize / 64..*numbers.end() as usize / 64 + 1;
+        self.count_in(words) != 0
     }
 
     /// The bits of word `word` whose numbers are below the bound.
@@ -140,20 +145,25 @@ impl Members {
     }
 }
 
-/// Numbers added to a set a word of them at a time, as they come in
-/// ascending order; the last word when dropped.
-pub struct Adding<'a> {
+/// Numbers added to a set, or taken out of it, a word of them at a time, as
+/// they come in ascending order; the last word when dropped.
+pub struct WordMarks<'a> {
     set: &'a Members,
+    adds: bool,
     word: usize,
     bits: u64,
 }
 
-impl<'a> Adding<'a> {
-    pub fn to(set: &'a Members) -> Adding<'a> {
-        Adding { set, word: 0, bits: 0 }
+impl<'a> WordMarks<'a> {
+    pub fn adding(set: &'a Members) -> WordMarks<'a> {
+        WordMarks { set, adds: true, word: 0, bits: 0 }
     }
 
-    pub fn add(&mut self, number: u32) {
+    pub fn removing(set: &'a Members) -> WordMarks<'a> {
+        WordMarks { set, adds: false, word: 0, bits: 0 }
+    }
+
+    pub fn mark(&mut self, number: u32) {
         let word = number as usize / 64;
         if word != self.word {
             self.flush();
@@ -163,14 +173,15 @@ impl<'a> Adding<'a> {
     }
 
     fn flush(&mut self) {
-        if self.bits != 0 {
-            self.set.insert_bits(self.word, self.bits);
-            self.bits = 0;
+        match std::mem::take(&mut self.bits) {
+            0 => {}
+            bits if self.adds => _ = self.set.insert_bits(self.word, bits),
+            bits => self.set.remove_bits(self.word, bits),
         }
     }
 }
 
-impl Drop for Adding<'_> {
+impl Drop for WordMarks<'_> {
     fn drop(&mut self) {
         self.flush();
     }
@@ -244,12 +255,20 @@ mod tests {
         assert_eq!(set.words(), 3);
         let added = Members::new(200).unwrap();
         {
-            let mut adding = Adding::to(&added);
+            let mut adding = WordMarks::adding(&added);
             for n in [1, 5, 63, 64, 70, 199, 7] {
-                adding.add(n);
+                adding.mark(n);
             }
             assert_eq!(added.count(), 6, "a word at a time: 7 not yet");
         }
         assert_eq!(added.iter().collect::<Vec<_>>(), [1, 5, 7, 63, 64, 70, 199]);
+        {
+            let mut removing = WordMarks::removing(&added);
+            [5, 6, 64, 199, 500].iter().for_each(|&n| removing.mark(n));
+        }
+        assert_eq!(added.iter().collect::<Vec<_>>(), [1, 7, 63, 70], "6 was not there, 500 is past every word");
+        let near = |numbers| added.any_near(numbers);
+        assert!(near(0..=0) && near(8..=20) && near(127..=199), "a word of theirs holds some");
+        assert!(!near(128..=199) && !near(200..=u32::MAX) && !near(u32::MAX..=u32::MAX));
     }
 }
