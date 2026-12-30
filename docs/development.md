@@ -125,3 +125,22 @@ answer is left out of the times, and any failure makes the command exit with
 status 1. Run it on the computer the bridge serves,
 against the database's own folder: on Windows from a WSL mount the file
 reads, not the bridge, set the times.
+
+### The README's figures
+
+The README's table of [how fast](../README.md#how-fast-it-reads-and-searches)
+the bridge reads and searches was measured over HTTP, one question at a time, on
+the version 6 database of 12.6 million games and the computer it names:
+
+- **The reading and the index** are medians of three builds, each with the
+  database dropped from the file cache before it. The reading is the build's
+  stream pass. It also writes the moves it played to disk, for the searches, and
+  leaves out the 6,136 games of Chess960, which the index does not hold.
+- **The searches** are medians of five rounds, each on a bridge just started:
+  102 positions of four openings, 12 players from the one with the most games to
+  one with a few, six of those players in 52 positions each, and the material of
+  a rook ending. A search answers with the number of games found and the first
+  50 of them.
+- **The longer first times** are 12 players asked for in a position with no
+  search for them before, and the first search by material after each of the
+  three builds.

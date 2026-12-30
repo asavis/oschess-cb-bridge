@@ -8,6 +8,8 @@ Store's copy, which updates itself through the Store (#153).
 
 - **Category:** Utilities & tools.
 - **Privacy policy:** https://github.com/asavis/oschess-cb-bridge#code-signing-policy
+  (keep that heading and its «Privacy» part in the README; the part leads to the
+  whole text, [privacy.md](privacy.md))
 - **Website:** https://github.com/asavis/oschess-cb-bridge
 - **Support contact:** https://github.com/asavis/oschess-cb-bridge/issues
 - **Pricing:** free, in every market.
@@ -113,8 +115,8 @@ open, and the bridge's settings window with its engine section.
 A utility with no violence, no user-generated content shared with others, no
 chat, no purchases, no location and no personal data collected: every
 content question is answered «No». The failure reports (#333) carry technical
-data only, as README's "Privacy" lists it: no account, name or identifier of
-the user.
+data only, as [privacy.md](privacy.md) lists it: no account, name or identifier
+of the user.
 
 ## Restricted capability: runFullTrust
 
