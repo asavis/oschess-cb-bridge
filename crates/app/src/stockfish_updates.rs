@@ -182,6 +182,28 @@ pub struct Look<'a> {
     pub now: SystemTime,
 }
 
+/// An error as a line of the log says it, without a path or a value of the
+/// settings (#432).
+struct Logged(String);
+
+impl From<String> for Logged {
+    fn from(e: String) -> Logged {
+        Logged(e)
+    }
+}
+
+impl From<config::Error> for Logged {
+    fn from(e: config::Error) -> Logged {
+        Logged(e.logged())
+    }
+}
+
+impl From<stockfish::Error> for Logged {
+    fn from(e: stockfish::Error) -> Logged {
+        Logged(e.logged)
+    }
+}
+
 impl Look<'_> {
     /// While «Update Stockfish automatically» is on, looks up the newest
     /// release and, when the chosen engine is an older build the bridge
@@ -192,17 +214,26 @@ impl Look<'_> {
     /// option is read again after it and after the probe, and is not changed
     /// while the choice is saved. Once the chosen build is the newest,
     /// the older builds the bridge installed go ([`Look::remove_older`]). A
-    /// failed lookup or installation changes nothing.
+    /// failed lookup or installation changes nothing. The error is for the log
+    /// alone, so it names no path (#432).
     pub fn run(
         &self,
         wait: impl FnOnce() -> bool,
         probe: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<Outcome, String> {
+        self.look(wait, probe).map_err(|Logged(e)| e)
+    }
+
+    fn look(
+        &self,
+        wait: impl FnOnce() -> bool,
+        probe: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<Outcome, Logged> {
         if !self.wanted() {
             return Ok(Outcome::Off);
         }
         let newest = self.known.look_up(self.transport, self.arch, self.now)?;
-        let chosen = config::load_or_create(self.config_path)?.engine;
+        let chosen = config::load(self.config_path)?.engine;
         let Some(current) = chosen.as_deref().and_then(|c| stockfish::installed_version(self.data, c)) else {
             return Ok(Outcome::NotOurs);
         };
@@ -211,11 +242,18 @@ impl Look<'_> {
             return Ok(Outcome::Current);
         }
         let version = newest.version.to_string();
-        let install = || stockfish::install(self.data, &newest, self.transport, &mut |_| {});
+        let install = || Ok(stockfish::install(self.data, &newest, self.transport, &mut |_| {})?);
+        // A refusal names the program by its path, and the log by its name.
+        let probe = |exe: &Path| {
+            let name = exe.file_stem().unwrap_or_default().to_string_lossy();
+            probe(exe).map_err(|why| bridge::log::naming(exe, &name, &why))
+        };
         // The option is read again after the wait and, under the preferences'
         // lock held while the choice is saved, after the probe.
         let confirm = || prefs::hold_if(self.data, |p| p.stockfish_auto_update);
-        if !self.choices.update(self.config_path, install, || wait() && self.wanted(), probe, confirm)? {
+        let chosen: Result<bool, Logged> =
+            self.choices.update(self.config_path, install, || wait() && self.wanted(), probe, confirm);
+        if !chosen? {
             return Ok(if self.wanted() { Outcome::Kept(version) } else { Outcome::Withdrawn(version) });
         }
         self.remove_older();
@@ -242,10 +280,10 @@ impl Look<'_> {
         });
         let Some(Some((removed, failed))) = removal else { return };
         for version in removed {
-            bridge::log!("Stockfish update: Stockfish {version} removed");
+            bridge::log!("updating Stockfish: Stockfish {version} removed");
         }
         for reason in failed {
-            bridge::log!("Stockfish update: an older build stays for now: {reason}");
+            bridge::log!("updating Stockfish: an older build stays for now: {reason}");
         }
     }
 }
@@ -574,6 +612,55 @@ mod tests {
         assert_eq!(builds(&dir), ["stockfish-19"]);
         assert!(!choices.installing());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What stops an update is told without a path or a value of the
+    /// settings, relative ones included: settings that cannot be read, before
+    /// the update and as it chooses, a build that cannot take its place, and
+    /// one that does not start (#432).
+    #[test]
+    fn a_failed_look_names_no_path() {
+        let dir = folder("Jane Doe");
+        let config_path = dir.join("bridge.toml");
+        let (choices, known, transport) = (Choices::new(), Known::new(), fake(Ok(hello("20"))));
+        let look = Look {
+            data: &dir,
+            config_path: &config_path,
+            choices: &choices,
+            known: &known,
+            transport: &transport,
+            arch: Arch::X86_64,
+            now: now(),
+        };
+        let unread = Err("bridge.toml: line 1: not a value".to_string());
+        std::fs::write(&config_path, "engine = MarkerFolder\\PrivateEngine.exe\n").unwrap();
+        assert_eq!(look.run(|| true, |_| Ok(())), unread);
+
+        let exe = installed(&dir, "19");
+        choose_anew(&config_path, &exe);
+        let broken = || std::fs::write(&config_path, "databases = MarkerGames\\OnlyThis.pgn\n").is_ok();
+        assert_eq!(look.run(broken, |_| Ok(())), unread);
+
+        std::fs::remove_dir_all(dir.join("engines").join("stockfish-20")).unwrap();
+        choose_anew(&config_path, &exe);
+        std::fs::create_dir_all(dir.join("engines").join("stockfish-20")).unwrap();
+        std::fs::write(dir.join("engines").join(".previous-stockfish-20"), "in the way").unwrap();
+        // Windows moves no folder while a file in it is open.
+        let _open = std::fs::File::create(dir.join("engines").join("stockfish-20").join("open")).unwrap();
+        let stuck = look.run(|| true, |_| Ok(())).unwrap_err();
+        assert!(stuck.starts_with("stockfish-20: "), "{stuck}");
+        drop(_open);
+
+        std::fs::remove_dir_all(dir.join("engines").join("stockfish-20")).unwrap();
+        let refuses = |exe: &Path| Err(format!("The engine {} did not start: denied", exe.display()));
+        let refused = look.run(|| true, refuses).unwrap_err();
+        assert!(!refused.contains("Jane") && refused.ends_with(" did not start: denied"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Chooses `exe` in settings written anew: those there may be unreadable.
+    fn choose_anew(config_path: &Path, exe: &Path) {
+        config::save(config_path, &config::Config { engine: Some(exe.into()), ..Default::default() }).unwrap();
     }
 
     /// With the option off, nothing is looked up; turned off while an update

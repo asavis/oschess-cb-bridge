@@ -91,7 +91,7 @@ pub fn load(path: &Path) -> Result<Config, Error> {
     read_file(path)?.ok_or_else(|| Error { path: path.to_owned(), why: Why::Missing })
 }
 
-/// Why `bridge.toml` cannot be read or made. Its message, which the console
+/// Why `bridge.toml` cannot be read, made or saved. Its message, which the console
 /// and the windows show, names the file's path and quotes the text at fault;
 /// [`Error::logged`] does neither (#117).
 #[derive(Debug)]
@@ -307,10 +307,10 @@ pub fn render(config: &Config) -> String {
 
 /// Writes `config` to `path` through a temporary file, so a reader never sees
 /// half a file.
-pub fn save(path: &Path, config: &Config) -> Result<(), String> {
+pub fn save(path: &Path, config: &Config) -> Result<(), Error> {
     crate::files::write_atomic(path, render(config).as_bytes()).map_err(|e| {
         crate::fault!("bridge.toml cannot be saved: {e}");
-        format!("{}: {e}", path.display())
+        Error { path: path.to_owned(), why: Why::Io(e) }
     })
 }
 
@@ -318,7 +318,7 @@ pub fn save(path: &Path, config: &Config) -> Result<(), String> {
 /// the result, holding the one lock every change in this process takes, so
 /// two changes at once, such as a folder added while an install chooses its
 /// engine, both land (#62). The saved settings.
-pub fn update(path: &Path, change: impl FnOnce(&Config) -> Config) -> Result<Config, String> {
+pub fn update(path: &Path, change: impl FnOnce(&Config) -> Config) -> Result<Config, Error> {
     let _one = changing();
     create(path)?;
     let now = read_file(path)?.ok_or_else(|| Error { path: path.to_owned(), why: Why::Missing })?;

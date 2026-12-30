@@ -87,7 +87,8 @@ problem».
   `%LOCALAPPDATA%\oschess bridge\index`, some 4 GB for the Mega Database. The
   Store's copy keeps the folders it creates inside its package,
   `%LOCALAPPDATA%\Packages\<package>\LocalCache`. The log names no database,
-  game or path, so it can go into an issue as it is.
+  game or path, so it can go into an issue as it is. Versions up to 1.2612.3001
+  could in rare cases write a path, so look through a log of theirs first.
 - **Removing it.** Settings → Apps → Installed apps → oschess bridge →
   Uninstall. The Store's copy takes the folders inside its package with it. The
   two folders outside it, of the other copy or an earlier one, you delete by

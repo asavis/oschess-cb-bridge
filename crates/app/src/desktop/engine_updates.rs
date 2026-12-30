@@ -47,7 +47,7 @@ pub fn start(app: &AppHandle) {
 pub fn look_now(app: &AppHandle) {
     let app = app.clone();
     if let Err(e) = std::thread::Builder::new().name("stockfish-update-now".into()).spawn(move || look(&app)) {
-        bridge::fault!("Stockfish update: no worker thread: {e}");
+        bridge::fault!("updating Stockfish: no worker thread: {e}");
     }
 }
 
@@ -81,7 +81,7 @@ fn look(app: &AppHandle) {
     }
     match outcome {
         Ok(Outcome::Updated(version)) => {
-            bridge::log!("Stockfish update: Stockfish {version} installed and chosen");
+            bridge::log!("updating Stockfish: Stockfish {version} installed and chosen");
             let strings = &shared.strings;
             notify(
                 app,
@@ -90,15 +90,15 @@ fn look(app: &AppHandle) {
             );
         }
         Ok(Outcome::Kept(version)) => {
-            bridge::log!("Stockfish update: Stockfish {version} installed; another engine was chosen meanwhile");
+            bridge::log!("updating Stockfish: Stockfish {version} installed; another engine was chosen meanwhile");
         }
         Ok(Outcome::Withdrawn(version)) => {
             bridge::log!(
-                "Stockfish update: Stockfish {version} installed; the update was turned off before the switch"
+                "updating Stockfish: Stockfish {version} installed; the update was turned off before the switch"
             );
         }
         Ok(Outcome::Off | Outcome::Current | Outcome::NotOurs) => {}
-        Err(e) => bridge::log!("Stockfish update: {e}"),
+        Err(e) => bridge::log!("Stockfish is not updated: {e}"),
     }
     notice_offer(app, &shared.strings, &data, &config_path, arch);
 }
@@ -112,7 +112,8 @@ fn notice_offer(app: &AppHandle, strings: &Strings, data: &Path, config_path: &P
     let found = found_engines(data);
     let running = env!("CARGO_PKG_VERSION");
     let Some(chosen) = choices::offer_notice(data, config.engine.as_deref(), &found, running, &newest) else { return };
-    bridge::log!("Stockfish offer: Stockfish {} in place of {chosen}, told in a notice", newest.version);
+    // Without the chosen engine's name: a .uci file of the user's may give it.
+    bridge::log!("a notice offers Stockfish {}", newest.version);
     notify_opening(
         app,
         strings.fill("toast.stockfishOffer.title", &[("version", &newest.version)]),

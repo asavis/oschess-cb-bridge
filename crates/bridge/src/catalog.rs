@@ -861,7 +861,7 @@ impl Catalog {
                 None => {
                     let entry = Entry::new(item, &self.shared, Arc::default());
                     if entry.format == Format::Pgn {
-                        crate::write::remove_leftover(&entry.path);
+                        crate::write::remove_leftover(&entry.id, &entry.path);
                     }
                     Arc::new(entry)
                 }

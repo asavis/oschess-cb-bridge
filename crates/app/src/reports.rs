@@ -6,11 +6,12 @@
 //! What a report holds is a fixed list ([`event`]): the kind of failure and
 //! where it happened, the bridge's version and channel, the versions of
 //! Windows and WebView2, the app's language, how long it had run, and the end
-//! of `bridge.log`, which names no file, database, game or query of the
-//! user's (#117). Every text passes through [`clean`] before it leaves:
-//! paths become `<path>`, and the words of [`Context::private`], such as the
-//! pairing code and the databases' names, `<private>`. A report has no user,
-//! no machine name and no address.
+//! of `bridge.log`, which names no path, database, game or query of the
+//! user's (#117), and of the user's files the program of the chess engine
+//! alone, without its folder. Every text passes through [`clean`] before it
+//! leaves: paths become `<path>`, and the words of [`Context::private`], such
+//! as the pairing code and the databases' names, `<private>`. A report has no
+//! user, no machine name and no address.
 //!
 //! A report waits in the [`Outbox`], a folder in the data folder, until
 //! [`deliver`] has it answered: on `2xx` it is deleted, on `429`, `5xx` or no
@@ -22,8 +23,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-
-use crate::diagnostics;
 
 /// Where reports go: the `bridge` project of oschess's GlitchTip
 /// (asavis/oschess#16588). Its key only lets a client submit events, as the
@@ -164,8 +163,8 @@ pub struct Context {
     pub uptime: Duration,
     /// The end of `bridge.log`, oldest line first.
     pub log: Vec<String>,
-    /// Words no report may carry: the pairing code, the databases' names,
-    /// the user's and the computer's names.
+    /// Words no report may carry: the pairing code, the databases' names, the
+    /// user's and the computer's names.
     pub private: Vec<String>,
 }
 
@@ -184,7 +183,7 @@ pub struct Event {
 
 /// `text` without paths and without the words of `private`, shortened.
 pub fn clean(text: &str, private: &[String]) -> String {
-    let mut text = diagnostics::without_paths(text);
+    let mut text = bridge::log::without_paths(text);
     // The longest first: a name that holds another goes whole.
     let mut words: Vec<&String> = private.iter().filter(|w| w.chars().count() >= 3).collect();
     words.sort_by_key(|w| std::cmp::Reverse(w.len()));
@@ -430,9 +429,21 @@ pub fn deliver(
 /// The most of the log's end [`log_tail`] reads.
 const LOG_TAIL_BYTES: u64 = 64 << 10;
 
+/// How the versions up to 1.2612.3001 worded the lines that could hold a path,
+/// a value of the settings or an engine's name from a file (#432). [`clean`] knows a path by its start,
+/// which a relative one lacks, so no such line goes with a report. A line of
+/// today says none of these words.
+const OLDER_WITH_PATHS: [&str; 5] = [
+    " left by a write that did not end",
+    " was downloaded and not installed: ",
+    " the Stockfish download was refused: ",
+    " Stockfish update: ",
+    " Stockfish offer: ",
+];
+
 /// The last lines of the log at `path`, oldest first: from at most its last
-/// 64 KiB, without the line that cut runs through. None when it cannot be
-/// read.
+/// 64 KiB, without the line that cut runs through and those worded as in
+/// [`OLDER_WITH_PATHS`]. None when it cannot be read.
 pub fn log_tail(path: &Path) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
@@ -445,6 +456,7 @@ pub fn log_tail(path: &Path) -> Vec<String> {
     if from > 0 && !lines.is_empty() {
         lines.remove(0);
     }
+    lines.retain(|line| !OLDER_WITH_PATHS.iter().any(|words| line.contains(words)));
     lines
 }
 
@@ -739,6 +751,41 @@ mod tests {
         assert_eq!(seen.len(), 1);
         let text = std::fs::read_to_string(outbox.seen()).unwrap();
         assert!(!text.contains("x.rs"), "a failure is named by a digest only");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The lines an older version wrote with a path stay out of a report, and
+    /// those around them and today's go (#432).
+    #[test]
+    fn an_older_versions_path_leaves_with_no_report() {
+        let dir = scratch("older");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("bridge.log");
+        let old = [
+            r"T1 removed MarkerTree\Games.pgn.oschess-tmp left by a write that did not end",
+            r"T1 MarkerTree\Games.pgn.oschess-tmp left by a write that did not end cannot be removed: denied",
+            r"T1 Stockfish 21 was downloaded and not installed: MarkerTree (1)/Profile\engines\stockfish-21: denied",
+            r"T1 Stockfish update: MarkerTree (1)/Profile\engines\stockfish-21: denied",
+            r"T1 Stockfish update: bridge.toml: line 1: not a value: \MarkerTree\PrivateEngine.exe",
+            r"T1 Stockfish update: Stockfish Portable\bridge.toml: line 1: not a value: MarkerFolder\PrivateEngine.exe",
+            r"T1 Stockfish offer: Stockfish 21 in place of MarkerTree\stockfish-17\engine.exe, told in a notice",
+            r"T1 the Stockfish download was refused: The download failed (exit code: 23): MarkerTree\x.zip",
+        ];
+        let kept = [
+            "T1 the bridge 1.2612.3001 starts on port 39581",
+            "T2 updating Stockfish: Stockfish 21 installed and chosen",
+            "T2 a notice offers Stockfish 21",
+            "T2 updating Stockfish: an older build stays for now: stockfish-19: denied",
+            "T2 Stockfish 21 cannot be installed after its download: stockfish-21: denied",
+            "T2 Stockfish is not updated: bridge.toml: line 1: not a value",
+            "T2 curl refused the Stockfish download: The download failed (exit code: 23)",
+            "T2 removed what a write that did not end left beside database 0123456789abcdef",
+        ];
+        std::fs::write(&log, [&old[..], &kept[..]].concat().join("\r\n")).unwrap();
+        let context = Context { log: log_tail(&log), ..context() };
+        assert_eq!(context.log, kept);
+        let event = event(&window_report(), &context, [1; 16], UNIX_EPOCH);
+        assert!(!event.envelope.contains("Marker") && event.envelope.contains("T2 curl refused"), "{}", event.envelope);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

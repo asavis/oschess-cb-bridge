@@ -64,7 +64,7 @@ impl Choices {
     ) -> Result<(), E> {
         let _one = lock(&self.choosing);
         probe(&engine)?;
-        Ok(self.save(config_path, engine)?)
+        Ok(self.save(config_path, engine).map_err(String::from)?)
     }
 
     /// Installs Stockfish with `install`, which answers the executable, then
@@ -94,15 +94,17 @@ impl Choices {
     /// After the probe, `confirm` gives the choice up the same way by
     /// answering `None`; what it answers otherwise is held while the choice
     /// is saved, such as the preferences' lock ([`crate::prefs::hold_if`]),
-    /// so that a probe of seconds cannot outlast a reason to give up.
-    pub fn update<G>(
+    /// so that a probe of seconds cannot outlast a reason to give up. The
+    /// error `E` takes those of the installation and of `bridge.toml` whole,
+    /// for a caller that logs them.
+    pub fn update<G, E: From<String> + From<config::Error>>(
         &self,
         config_path: &Path,
-        install: impl FnOnce() -> Result<PathBuf, String>,
+        install: impl FnOnce() -> Result<PathBuf, E>,
         wait: impl FnOnce() -> bool,
         probe: impl FnOnce(&Path) -> Result<(), String>,
         confirm: impl FnOnce() -> Option<G>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, E> {
         let (ticket, exe) = {
             let _installing = self.begin_installing()?;
             (self.ticket(), install()?)
@@ -116,19 +118,19 @@ impl Choices {
     /// Chooses the build `exe` an installation that began at `ticket`
     /// installed, once `probe` accepts it and `confirm` answers, unless an
     /// engine was chosen since.
-    fn choose_installed<G>(
+    fn choose_installed<G, E: From<String> + From<config::Error>>(
         &self,
         ticket: Ticket,
         config_path: &Path,
         exe: PathBuf,
         probe: impl FnOnce(&Path) -> Result<(), String>,
         confirm: impl FnOnce() -> Option<G>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, E> {
         let _one = lock(&self.choosing);
         probe(&exe)?;
         let Some(_confirmed) = confirm() else { return Ok(false) };
         // A choice made while the download ran stands; the build stays listed.
-        self.save_if_current(ticket, config_path, exe)
+        Ok(self.save_if_current(ticket, config_path, exe)?)
     }
 
     /// Runs `settled` while no installation runs and no engine is being
@@ -156,7 +158,7 @@ impl Choices {
     }
 
     /// Saves `engine` as the choice in the `bridge.toml` at `config_path`, now.
-    fn save(&self, config_path: &Path, engine: PathBuf) -> Result<(), String> {
+    fn save(&self, config_path: &Path, engine: PathBuf) -> Result<(), config::Error> {
         config::update(config_path, |c| config::Config { engine: Some(engine), ..c.clone() })?;
         self.saved.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -164,7 +166,7 @@ impl Choices {
 
     /// Saves `engine` as the choice only if nothing was chosen since `ticket`;
     /// whether it was saved. The caller holds the lock every choice takes.
-    fn save_if_current(&self, ticket: Ticket, config_path: &Path, engine: PathBuf) -> Result<bool, String> {
+    fn save_if_current(&self, ticket: Ticket, config_path: &Path, engine: PathBuf) -> Result<bool, config::Error> {
         if self.saved.load(Ordering::SeqCst) != ticket.0 {
             return Ok(false);
         }
@@ -407,7 +409,7 @@ mod tests {
         let toml = dir.join("bridge.toml");
         let choices = Choices::new();
         let events = RefCell::new(Vec::new());
-        let chosen = choices.update(
+        let chosen: Result<bool, String> = choices.update(
             &toml,
             || {
                 events.borrow_mut().push(format!("install, installing {}", choices.installing()));
@@ -428,7 +430,7 @@ mod tests {
         assert_eq!(engine_in(&toml), Some(PathBuf::from("stockfish-20.exe")));
 
         // The user chooses Lc0 while the update waits for the bridge to be idle.
-        let chosen = choices.update(
+        let chosen: Result<bool, String> = choices.update(
             &toml,
             || Ok(PathBuf::from("stockfish-21.exe")),
             || {
@@ -451,7 +453,7 @@ mod tests {
         let toml = dir.join("bridge.toml");
         let choices = Choices::new();
         let probed = RefCell::new(false);
-        let chosen = choices.update(
+        let chosen: Result<bool, String> = choices.update(
             &toml,
             || Ok(PathBuf::from("stockfish-20.exe")),
             || false,
@@ -476,7 +478,7 @@ mod tests {
         let toml = dir.join("bridge.toml");
         let choices = Choices::new();
         let events = RefCell::new(Vec::new());
-        let refused = choices.update(
+        let refused: Result<bool, String> = choices.update(
             &toml,
             || Ok(PathBuf::from("stockfish-20.exe")),
             || true,
@@ -499,7 +501,7 @@ mod tests {
                 self.1.borrow_mut().push("released");
             }
         }
-        let granted = choices.update(
+        let granted: Result<bool, String> = choices.update(
             &toml,
             || Ok(PathBuf::from("stockfish-20.exe")),
             || true,

@@ -174,7 +174,7 @@ pub async fn remove_database(app: AppHandle, path: String) -> Answer<SettingsVie
 /// Writes the settings `change` makes to `bridge.toml`, under the lock every
 /// change of it takes (`config::update`).
 fn change_config(app: &AppHandle, change: impl FnOnce(&config::Config) -> config::Config) -> Result<(), String> {
-    config::update(&shared(app).config_path()?, change).map(drop)
+    config::update(&shared(app).config_path()?, change).map(drop).map_err(String::from)
 }
 
 /// The engines on this computer and the chosen one. Reading the engine
@@ -233,6 +233,7 @@ pub async fn install_stockfish(app: AppHandle, window: WebviewWindow) -> Answer<
             stockfish::install(&data, &build, &stockfish::System, &mut |progress| {
                 let _ = window.emit_to(label.as_str(), "stockfish-progress", InstallProgress::from(progress));
             })
+            .map_err(String::from)
         };
         CHOICES.install(&config_path, install, |exe| engine::probe(exe).map(drop)).map(drop)
     })
