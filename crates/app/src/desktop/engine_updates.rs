@@ -112,7 +112,8 @@ fn notice_offer(app: &AppHandle, strings: &Strings, data: &Path, config_path: &P
     let found = found_engines(data);
     let running = env!("CARGO_PKG_VERSION");
     let Some(chosen) = choices::offer_notice(data, config.engine.as_deref(), &found, running, &newest) else { return };
-    bridge::log!("Stockfish offer: Stockfish {} in place of {chosen}, told in a notice", newest.version);
+    // Without the chosen engine's name: a .uci file of the user's may give it.
+    bridge::log!("a notice offers Stockfish {}", newest.version);
     notify_opening(
         app,
         strings.fill("toast.stockfishOffer.title", &[("version", &newest.version)]),

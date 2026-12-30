@@ -429,15 +429,16 @@ pub fn deliver(
 /// The most of the log's end [`log_tail`] reads.
 const LOG_TAIL_BYTES: u64 = 64 << 10;
 
-/// How the versions up to 1.2612.3001 worded the lines that could hold a path
-/// or a value of the settings (#432). [`clean`] knows a path by its start,
+/// How the versions up to 1.2612.3001 worded the lines that could hold a path,
+/// a value of the settings or an engine's name from a file (#432). [`clean`] knows a path by its start,
 /// which a relative one lacks, so no such line goes with a report. A line of
 /// today says none of these words.
-const OLDER_WITH_PATHS: [&str; 4] = [
+const OLDER_WITH_PATHS: [&str; 5] = [
     " left by a write that did not end",
     " was downloaded and not installed: ",
     " the Stockfish download was refused: ",
     " Stockfish update: ",
+    " Stockfish offer: ",
 ];
 
 /// The last lines of the log at `path`, oldest first: from at most its last
@@ -767,11 +768,13 @@ mod tests {
             r"T1 Stockfish update: MarkerTree (1)/Profile\engines\stockfish-21: denied",
             r"T1 Stockfish update: bridge.toml: line 1: not a value: \MarkerTree\PrivateEngine.exe",
             r"T1 Stockfish update: Stockfish Portable\bridge.toml: line 1: not a value: MarkerFolder\PrivateEngine.exe",
+            r"T1 Stockfish offer: Stockfish 21 in place of MarkerTree\stockfish-17\engine.exe, told in a notice",
             r"T1 the Stockfish download was refused: The download failed (exit code: 23): MarkerTree\x.zip",
         ];
         let kept = [
             "T1 the bridge 1.2612.3001 starts on port 39581",
             "T2 updating Stockfish: Stockfish 21 installed and chosen",
+            "T2 a notice offers Stockfish 21",
             "T2 updating Stockfish: an older build stays for now: stockfish-19: denied",
             "T2 Stockfish 21 cannot be installed after its download: stockfish-21: denied",
             "T2 Stockfish is not updated: bridge.toml: line 1: not a value",

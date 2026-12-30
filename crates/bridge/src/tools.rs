@@ -26,10 +26,12 @@ pub fn post(url: &str, headers: &[String], body: &Path) -> Result<u16, String> {
         curl.arg("--header").arg(header);
     }
     let mut data = std::ffi::OsString::from("@");
-    data.push(folders::outside(body));
+    let body = folders::outside(body);
+    data.push(&body);
     curl.arg("--data-binary").arg(data).args(["--output", if cfg!(windows) { "NUL" } else { "/dev/null" }]);
     curl.args(["--write-out", "%{http_code}"]).arg(url);
-    let written = run(curl, "curl.exe", "The report was not sent", 16)?;
+    let folder = body.parent().map(|dir| (dir, "the reports folder"));
+    let written = run(curl, "curl.exe", "The report was not sent", 16, folder)?;
     status(&written)
 }
 
@@ -44,9 +46,16 @@ fn status(written: &[u8]) -> Result<u16, String> {
 /// Runs the tool `name` as `command` and answers what it wrote, at most
 /// `limit` bytes: a tool that writes more is stopped, so that nothing it
 /// writes is held beyond that. A failure is `failed` with the tool's exit
-/// status and the reason it gave.
-pub fn run(command: std::process::Command, name: &str, failed: &str, limit: u64) -> Result<Vec<u8>, String> {
-    run_coded(command, name, failed, limit).map_err(|(_, why)| why)
+/// status and the reason it gave, which goes to the log: `folder` is the one of
+/// the files the tool was given, if any, and what the reason calls it (#432).
+pub fn run(
+    command: std::process::Command,
+    name: &str,
+    failed: &str,
+    limit: u64,
+    folder: Option<(&Path, &str)>,
+) -> Result<Vec<u8>, String> {
+    run_coded(command, name, failed, limit, folder).map_err(|(_, why)| why)
 }
 
 /// [`run`], with the tool's exit code beside why it failed when it exited
@@ -56,6 +65,7 @@ pub fn run_coded(
     name: &str,
     failed: &str,
     limit: u64,
+    folder: Option<(&Path, &str)>,
 ) -> Result<Vec<u8>, (Option<i32>, String)> {
     use std::io::Read;
     use std::process::Stdio;
@@ -93,7 +103,7 @@ pub fn run_coded(
     let status = child.wait().map_err(|e| (None, format!("{name}: {e}")))?;
     let stderr = errors.join().unwrap_or_default();
     read.map_err(|e| (None, format!("{name}: {e}")))?;
-    if status.success() { Ok(out) } else { Err((status.code(), failure(failed, &status.to_string(), &stderr))) }
+    if status.success() { Ok(out) } else { Err((status.code(), failure(failed, &status.to_string(), &stderr, folder))) }
 }
 
 /// The most a tool that should write nothing, `curl.exe` writing to a file
@@ -105,10 +115,15 @@ const ERRORS: usize = 64 << 10;
 
 /// `failed` with the tool's exit status `status` and the last line of its
 /// error output `stderr`, such as curl's "(23) Failure writing output to
-/// destination", at most [`REASON`] characters of it.
-fn failure(failed: &str, status: &str, stderr: &[u8]) -> String {
+/// destination", at most [`REASON`] characters of it. The path of `folder` is
+/// replaced by its name first: one cut short would not be known.
+fn failure(failed: &str, status: &str, stderr: &[u8], folder: Option<(&Path, &str)>) -> String {
     let text = String::from_utf8_lossy(stderr);
     let reason = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    let reason = match folder {
+        Some((path, name)) => crate::log::naming(path, name, reason),
+        None => reason.to_string(),
+    };
     let reason: String = reason.chars().take(REASON).collect();
     if reason.is_empty() { format!("{failed} ({status})") } else { format!("{failed} ({status}): {reason}") }
 }
@@ -150,11 +165,12 @@ mod tests {
             "sh",
             "The download failed",
             QUIET,
+            None,
         )
         .unwrap_err();
         assert_eq!(code, Some(63));
         assert!(why.ends_with("curl: (63) Maximum file size exceeded"), "{why}");
-        assert_eq!(run_coded(sh("yes"), "sh", "The lookup failed", 4).unwrap_err().0, None);
+        assert_eq!(run_coded(sh("yes"), "sh", "The lookup failed", 4, None).unwrap_err().0, None);
     }
 
     /// A tool's output is read up to the limit and no further: one that
@@ -168,12 +184,12 @@ mod tests {
             command.args(["-c", script]);
             command
         };
-        assert_eq!(run(sh("printf hello"), "sh", "The lookup failed", 5), Ok(b"hello".to_vec()));
+        assert_eq!(run(sh("printf hello"), "sh", "The lookup failed", 5, None), Ok(b"hello".to_vec()));
         assert_eq!(
-            run(sh("printf hello"), "sh", "The lookup failed", 4),
+            run(sh("printf hello"), "sh", "The lookup failed", 4, None),
             Err("The lookup failed: more than 4 bytes".into())
         );
-        let endless = run(sh("yes"), "sh", "The lookup failed", 1 << 20);
+        let endless = run(sh("yes"), "sh", "The lookup failed", 1 << 20, None);
         assert_eq!(endless, Err(format!("The lookup failed: more than {} bytes", 1 << 20)));
         // Endless error output stalls nothing, and is cut to its end.
         let noisy = run(
@@ -181,10 +197,13 @@ mod tests {
             "sh",
             "The lookup failed",
             16,
+            None,
         );
         assert_eq!(noisy, Err("The lookup failed (exit status: 6): curl: (6) no host".into()));
         assert!(
-            run(std::process::Command::new("/nonexistent/tool"), "tool", "x", 1).unwrap_err().starts_with("tool: ")
+            run(std::process::Command::new("/nonexistent/tool"), "tool", "x", 1, None)
+                .unwrap_err()
+                .starts_with("tool: ")
         );
     }
 
@@ -195,13 +214,28 @@ mod tests {
         let curl = b"Warning: Failed to open the file C:\\x\\.download.zip: No such file or directory\r\n\
                      curl: (23) client returned ERROR on write of 1369 bytes\r\n\r\n";
         assert_eq!(
-            failure("The download failed", "exit code: 23", curl),
+            failure("The download failed", "exit code: 23", curl, None),
             "The download failed (exit code: 23): curl: (23) client returned ERROR on write of 1369 bytes"
         );
-        assert_eq!(failure("Unpacking failed", "exit code: 1", b" \n"), "Unpacking failed (exit code: 1)");
-        let long = failure("The download failed", "exit code: 6", "é".repeat(1000).as_bytes());
+        assert_eq!(failure("Unpacking failed", "exit code: 1", b" \n", None), "Unpacking failed (exit code: 1)");
+        let long = failure("The download failed", "exit code: 6", "é".repeat(1000).as_bytes(), None);
         assert_eq!(long, format!("The download failed (exit code: 6): {}", "é".repeat(REASON)));
-        assert!(failure("x", "y", b"\xff\xfe broken").ends_with("broken"), "text that is not UTF-8 is kept readable");
+        assert!(
+            failure("x", "y", b"\xff\xfe broken", None).ends_with("broken"),
+            "text that is not UTF-8 is kept readable"
+        );
+    }
+
+    /// The folder of the files goes from the reason whole, however long its
+    /// path is, before the reason is cut (#432).
+    #[test]
+    fn a_failure_names_the_folder_of_the_files() {
+        let folder = Path::new("Jane Doe").join("deep/".repeat(80)).join("engines");
+        let said = format!("tar: Error opening archive: Failed to open '{}'", folder.join("a.zip").display());
+        let why = failure("Unpacking failed", "exit code: 1", said.as_bytes(), Some((&folder, "the engines folder")));
+        let place = Path::new("the engines folder").join("a.zip");
+        let reason = format!("tar: Error opening archive: Failed to open '{}'", place.display());
+        assert_eq!(why, format!("Unpacking failed (exit code: 1): {reason}"));
     }
 
     #[test]

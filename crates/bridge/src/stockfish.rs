@@ -175,13 +175,6 @@ pub struct Error {
     pub logged: String,
 }
 
-impl Error {
-    /// What a tool that worked in the folder `engines` said.
-    fn of_tool(engines: &Path, shown: String) -> Error {
-        Error { logged: crate::log::naming(engines, ENGINES, &shown), shown }
-    }
-}
-
 /// An error that names no path.
 impl From<String> for Error {
     fn from(message: String) -> Error {
@@ -199,6 +192,7 @@ impl From<Error> for String {
 const ENGINES: &str = "the engines folder";
 
 /// How the files arrive: the system's own tools on Windows, stand-ins in tests.
+/// An error names no path: it goes to the log.
 pub trait Transport: Sync {
     /// Downloads `url` to `to`, refusing more than `max_size` bytes.
     fn download(&self, url: &str, to: &Path, max_size: u64) -> Result<(), String>;
@@ -312,7 +306,7 @@ pub fn install(
     };
     clean();
     let result = (|| {
-        download_with_progress(transport, build, &zip, progress).map_err(|e| Error::of_tool(&engines, e))?;
+        download_with_progress(transport, build, &zip, progress)?;
         // A download can fail with the network; what follows should not, so
         // its failure is reported (#342).
         let installed = check_and_commit(data, build, transport, &zip, &staging, progress);
@@ -353,8 +347,7 @@ fn check_and_commit(
     progress(Progress::Unpacking);
     std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
     let members = [format!("stockfish/{}", build.exe), format!("stockfish/{LICENCE}")];
-    let engines = data.join("engines");
-    transport.extract(zip, &members, staging).map_err(|e| Error::of_tool(&engines, e))?;
+    transport.extract(zip, &members, staging)?;
     // Both files are there before anything is installed.
     for name in [build.exe, LICENCE] {
         if !staging.join("stockfish").join(name).is_file() {
@@ -475,9 +468,9 @@ impl Transport for System {
             .arg("--output")
             .arg(&to)
             .arg(url);
-        run_coded(curl, "curl.exe", "The download failed", QUIET).map(drop).map_err(|(code, why)| {
+        let folder = to.parent().map(|dir| (dir, ENGINES));
+        run_coded(curl, "curl.exe", "The download failed", QUIET, folder).map(drop).map_err(|(code, why)| {
             if refused_by_curl(code) {
-                let why = crate::log::naming(to.parent().unwrap_or(&to), ENGINES, &why);
                 crate::fault!("curl refused the Stockfish download: {why}");
             }
             why
@@ -485,9 +478,11 @@ impl Transport for System {
     }
 
     fn extract(&self, zip: &Path, members: &[String], to: &Path) -> Result<(), String> {
+        let zip = folders::outside(zip);
         let mut tar = system_tool("tar.exe")?;
-        tar.arg("-xf").arg(folders::outside(zip)).arg("-C").arg(folders::outside(to)).args(members);
-        run(tar, "tar.exe", "Unpacking failed", QUIET).map(drop)
+        tar.arg("-xf").arg(&zip).arg("-C").arg(folders::outside(to)).args(members);
+        let folder = zip.parent().map(|dir| (dir, ENGINES));
+        run(tar, "tar.exe", "Unpacking failed", QUIET, folder).map(drop)
     }
 
     fn fetch(&self, url: &str, max_size: u64) -> Result<Vec<u8>, String> {
@@ -499,7 +494,7 @@ impl Transport for System {
             .arg(url);
         // Before 8.4, curl bounds only an answer whose length the server
         // names; `run` bounds what it reads all the same.
-        run(curl, "curl.exe", "The lookup failed", max_size)
+        run(curl, "curl.exe", "The lookup failed", max_size, None)
     }
 }
 
