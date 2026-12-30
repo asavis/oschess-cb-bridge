@@ -114,20 +114,19 @@ impl Database {
             debug_assert!(READ.contains(&ext), "the classic reader opens {ext}, which cbh::READ does not list");
             file::with_extension(&stem, ext)
         };
-        let stated =
-            |header: &[u8; RECORD_SIZE]| Stated { size: header.be_u16::<0x03>().into(), version: header[0x05] };
-        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, stated)?;
-        let format_version = stated(&header).version;
+        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, |header| Stated {
+            size: header.be_u16::<0x03>().into(),
+            version: header[0x05],
+            // Stated twice; the second is 0 in some databases.
+            next: header.be_i32::<0x06>().max(header.be_i32::<0x28>()),
+        })?;
         let moves = DbFile::open(with(".cbg"))?;
         let annotations = DbFile::open_optional(with(".cba"))?;
         let annotations_len = annotations.as_ref().map(DbFile::size).transpose()?;
-        let beyond = |what| KNOWN.beyond(format_version, what);
-        let wide = match needs_wide(moves.size()?, annotations_len) {
-            true => Some(wide::Wide::open(with(".cbj"), &beyond)?),
-            false => None,
-        };
-        let entities = Entities::open(with, page, &beyond)?;
-        Ok(Database { stem, headers, moves, annotations, wide, entities, format_version, page })
+        let wide =
+            if needs_wide(moves.size()?, annotations_len) { Some(wide::Wide::open(with(".cbj"))?) } else { None };
+        let entities = Entities::open(with, page)?;
+        Ok(Database { stem, headers, moves, annotations, wide, entities, format_version: header[0x05], page })
     }
 
     pub fn stem(&self) -> &Path {

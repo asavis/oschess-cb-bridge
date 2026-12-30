@@ -50,16 +50,18 @@ or 729 in 16%. The reader takes the length from the header, reads 192 and 208,
 and refuses any other.
 
 It does not refuse a version for its number: a later one whose records have a
-known length is read, as version 6 would have been without the 16 bytes. When
-it cannot open a database, a version over 6, or records longer than 208 bytes,
-make it a newer format rather than a damaged one, if the file is made up of
-whole records of the length it states and that is over 192 bytes (#418). Where
-the header file is read and another file's header states more than the reader
-takes, as version 6 added types of entity, a version over 6 does the same; a
-header that states less than known, or more than its file holds, is damage,
-whatever else is in it.
-This is an inference: a damaged byte of the length can look like it. The
-classic reader does the same over version 5 and 46 bytes.
+known length is read, as version 6 would have been without the 16 bytes. A
+length it does not know makes a newer format rather than damage (#418) when the
+version is over 6 and the length over 192, or the length is over 208 in any
+version, if the rest of the header agrees: the file is made up of whole records
+of that length, and holds as many as the `int` at 0x10 counts, the id of the
+next game. That id is the record count plus 1, as the description gives it, in
+all 323 version 5 databases examined. This is an inference, as a damaged length
+can still pass for a newer one. Only the header file is judged: a database
+whose other files the reader refuses is damaged, whatever its version. The
+classic reader does the same over version 5 and 46 bytes, by the ids at 0x06
+and 0x28; in the 251 classic databases examined the first is the record count
+plus 1, and the second is that or 0.
 
 `.2cbg` and `.2cba` records are framed as before, and `.2lid` holds two more
 types of entity after the game tags, which the reader passes over. The strings

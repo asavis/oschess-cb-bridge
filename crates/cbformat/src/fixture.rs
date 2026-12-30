@@ -271,6 +271,7 @@ impl Builder {
         let mut cbh = vec![0u8; 192];
         cbh[0x0a..0x0c].copy_from_slice(&(192 + more.len() as u16).to_le_bytes());
         cbh[0x0d] = version;
+        cbh[0x10..0x14].copy_from_slice(&(self.records.len() as i32 + 1).to_le_bytes());
         cbh.extend(more);
         let mut cba = self.cba.clone();
         for rec in &self.records {

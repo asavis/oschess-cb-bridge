@@ -12,7 +12,6 @@ use crate::bytes::Fields;
 use crate::codepage::{CodePage, Evidence};
 use crate::file::DbFile;
 use crate::game::{Date, Player, Tournament};
-use crate::recordfile::Beyond;
 use crate::{Error, Result};
 
 /// Bytes of an entity file's header, before 0 or 4 more.
@@ -78,14 +77,12 @@ struct EntityFile {
 }
 
 impl EntityFile {
-    /// Opens `path`, whose records must carry at least `min_data` bytes of
-    /// data; `beyond` is the error of a header that states more than is known.
-    fn open(path: PathBuf, min_data: usize, beyond: Beyond) -> Result<Self> {
+    /// Opens `path`, whose records must carry at least `min_data` bytes of data.
+    fn open(path: PathBuf, min_data: usize) -> Result<Self> {
         // The extension alone: the file's name is the database's, which the
         // bridge's log must not carry.
         let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let named = |what: String| format!(".{ext}: {what}");
-        let bad = |what: String| Error::Format(named(what));
+        let bad = |what: String| Error::Format(format!(".{ext}: {what}"));
         let file = DbFile::open(path)?;
         let len = file.size()?;
         if len < HEADER as u64 {
@@ -96,26 +93,16 @@ impl EntityFile {
         if h.le_i32::<0x08>() != MAGIC {
             return Err(bad("bad magic".into()));
         }
-        let (data, extra) = (h.le_i32::<0x0c>(), h.le_i32::<0x18>());
-        if data < min_data as i32 {
+        let data = h.le_i32::<0x0c>();
+        if !(min_data as i32..=MAX_DATA).contains(&data) {
             return Err(bad(format!("record data size {data}")));
         }
-        if extra != 0 && extra < 4 {
+        let extra = h.le_i32::<0x18>();
+        if extra != 0 && extra != 4 {
             return Err(bad(format!("{extra} extra header bytes")));
         }
-        let header = HEADER as u64 + extra as u64;
-        let record = LINKS as u64 + data as u64;
-        // More than is known: a later version's, in a file made up of its
-        // header and whole records.
-        let more = if data > MAX_DATA {
-            Some(format!("record data size {data}"))
-        } else {
-            (extra > 4).then(|| format!("{extra} extra header bytes"))
-        };
-        if let Some(what) = more {
-            let whole = len.checked_sub(header).is_some_and(|records| records.is_multiple_of(record));
-            return Err(if whole { beyond(named(what)) } else { bad(what) });
-        }
+        let header = (HEADER + extra as usize) as u64;
+        let record = (LINKS + data as usize) as u64;
         let count = len.saturating_sub(header) / record;
         Ok(EntityFile { file, header, record, count })
     }
@@ -186,12 +173,11 @@ impl Entities {
     /// words, the first [`SAMPLE`] bytes of each file give the page the
     /// database's names show, for a text whose own words show none (`3.7а`,
     /// `и т.д.`); the computer's page where they show none either.
-    /// `beyond` is as for `EntityFile::open`.
-    pub(super) fn open(with: impl Fn(&str) -> PathBuf, page: CodePage, beyond: Beyond) -> Result<Self> {
-        let players = EntityFile::open(with(".cbp"), PLAYER_DATA, beyond)?;
-        let tournaments = EntityFile::open(with(".cbt"), TOURNAMENT_DATA, beyond)?;
-        let annotators = EntityFile::open(with(".cbc"), ANNOTATOR_DATA, beyond)?;
-        let sources = EntityFile::open(with(".cbs"), SOURCE_DATA, beyond)?;
+    pub(super) fn open(with: impl Fn(&str) -> PathBuf, page: CodePage) -> Result<Self> {
+        let players = EntityFile::open(with(".cbp"), PLAYER_DATA)?;
+        let tournaments = EntityFile::open(with(".cbt"), TOURNAMENT_DATA)?;
+        let annotators = EntityFile::open(with(".cbc"), ANNOTATOR_DATA)?;
+        let sources = EntityFile::open(with(".cbs"), SOURCE_DATA)?;
         let mut fallback = page;
         if detects(page) {
             let mut e = Evidence::default();

@@ -348,54 +348,30 @@ fn a_later_format_is_told_apart_from_damage() {
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(error(&later), Error::Io(..)));
 
-    // A later version whose records have a known length is read. A `.2lid`
-    // header that states more than known is the version's too; one that states
-    // less, or that the file does not hold whole, is damaged.
-    // `size` and `types` as stated, then each entry's container size and
-    // count, in a file of `len` bytes.
-    let lid = |size: i32, types: i32, entries: &[(i32, i64)], len: usize| {
-        let mut b = [size.to_be_bytes(), types.to_be_bytes()].concat();
-        for (container, count) in entries {
-            b.extend(container.to_be_bytes());
-            b.extend(count.to_be_bytes());
-            b.extend((-1i64).to_be_bytes());
-        }
-        b.resize(len, 0);
-        b
-    };
-    const BIG: i32 = 1 << 21;
-    for (version, more) in [(7, 16), (7, 0), (6, 16)] {
-        let f = builder(20, 0).format(version, &vec![0; more]).write(&format!("version-{version}-{more}"));
-        let db = Database::open(f.base()).unwrap();
-        assert_eq!((db.record_count(), db.format_version()), (20, version));
-        let path = f.dir().join("db.2lid");
-        for (bytes, what) in [
-            (lid(808, 40, &[(16, 2)], 808 + 32), "size 808 for 40 types"),
-            (lid(70_000, 1, &[(16, 2)], 70_000 + 32), "size 70000 for 1 types"),
-            (lid(28, 1, &[(BIG, 2)], 28 + 2 * BIG as usize), "type 0 container size 2097152"),
-            (lid(48, 2, &[(16, 3), (BIG, 1)], 48 + 2 * (BIG as usize + 16) + 16), "type 1 container size 2097152"),
-            (lid(28, 1, &[(BIG, 0)], 28), "type 0 container size 2097152"),
-        ] {
+    // A length that makes whole records, but fewer than the header counts by
+    // its next id, is damage: 15 times 208 bytes are 13 times 240.
+    for (version, count, size, holds) in [(6, 14, 240u16, 12), (7, 14, 240, 12), (7, 0, 208 + 16, 0)] {
+        let f = builder(count, 0).format(version, &[0; 16]).write(&format!("count-{version}-{count}"));
+        let path = f.dir().join("db.2cbh");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0x0a..0x0c].copy_from_slice(&size.to_le_bytes());
+        bytes.resize(usize::from(size) * (holds + 1), 0);
+        for (next, whole) in [(holds as i32 + 2, false), (i32::MAX, false), (holds as i32 + 1, true), (0, true)] {
+            bytes[0x10..0x14].copy_from_slice(&next.to_le_bytes());
             std::fs::write(&path, &bytes).unwrap();
-            match version {
-                7 => newer(&f, &format!(".2lid header: {what}, in format version 7")),
-                _ => damaged(&f),
-            }
-            // One byte short of what the header states.
-            std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-            damaged(&f);
+            if whole { newer(&f, &format!("record size {size}")) } else { damaged(&f) }
         }
-        let mut broken = vec![vec![0; 184]];
-        broken.extend([(-1, 1), (16, -1), (BIG, -1), (BIG, i64::MAX)].map(|entry| lid(28, 1, &[entry], 28)));
-        broken.extend([[(BIG, 0), (16, -1)], [(16, -1), (BIG, 0)], [(BIG, 0), (-1, 0)]].map(|e| lid(48, 2, &e, 48)));
-        broken.push(lid(808, 40, &[(16, 0), (16, -1)], 808));
-        broken.extend([-1, 0, 2, 40, i32::MAX].map(|types| lid(28, types, &[(16, 0)], 28)));
-        broken.extend((-1..8).flat_map(|size| [-1, 0, 1, 40].map(|types| lid(size, types, &[], 8))));
-        broken.extend([0, 7, 8, 27].map(|len| lid(28, 1, &[(16, 0)], len)));
-        for bytes in broken {
-            std::fs::write(&path, bytes).unwrap();
-            damaged(&f);
-        }
+    }
+
+    // A later version whose records have a known length is read, and nothing
+    // but the header file makes a database a newer one.
+    for more in [0, 16] {
+        let f = builder(20, 0).format(7, &vec![0; more]).write(&format!("version-7-{more}"));
+        let db = Database::open(f.base()).unwrap();
+        assert_eq!((db.record_count(), db.format_version()), (20, 7));
+        let path = f.dir().join("db.2lid");
+        std::fs::write(&path, [0; 184]).unwrap();
+        damaged(&f);
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(error(&f), Error::Io(..)));
     }

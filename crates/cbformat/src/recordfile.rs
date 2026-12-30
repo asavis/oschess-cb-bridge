@@ -18,45 +18,35 @@ pub(crate) struct Known {
     pub(crate) latest: u8,
 }
 
-/// What a header file states of its own format: how long a record is, and the
-/// version number.
+/// What a header file states of its own format: how long a record is, the
+/// version number, and the id the next game to be added gets, which is one
+/// more than the records there are.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) size: usize,
     pub(crate) version: u8,
+    pub(crate) next: i32,
 }
 
 impl Known {
-    /// Why a file `name` is refused that states a record length not known. A
-    /// later version, or records longer than any known, say that ChessBase
-    /// changed the format, as version 6 did (`docs/format-notes.md`), but only
-    /// in a file that is `whole`, made up of the records it states, and of
-    /// none shorter than the shortest known, as the format has only grown:
-    /// damage can leave any number there.
-    fn refuse(&self, name: &str, stated: Stated, whole: bool) -> Error {
-        let Stated { size, version } = stated;
+    /// Why a file `name` of `len` bytes is refused that states a record length
+    /// not known. A later version, or records longer than any known, say that
+    /// ChessBase changed the format, as version 6 did (`docs/format-notes.md`),
+    /// but only where the rest of the header agrees, as damage can leave any
+    /// number there: the file is made up of records of that length, holds as
+    /// many as it counts, and none is shorter than the shortest known, as the
+    /// format has only grown.
+    fn refuse(&self, name: &str, stated: Stated, len: u64) -> Error {
+        let Stated { size, version, next } = stated;
         let sizes = self.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(" or ");
         let what = format!("{name} record size {size} in format version {version}, expected {sizes}");
         let longer = self.sizes.iter().all(|&known| size > known);
         let later = version > self.latest && self.sizes.iter().any(|&known| size > known);
-        if whole && (longer || later) { Error::Newer(what) } else { Error::Format(what) }
-    }
-
-    /// Why another file of a database of format `version` is refused whose
-    /// header states more than the reader takes: a later version may have
-    /// added it. A reader asks here last, once nothing in the header is less
-    /// than known or runs past the file, which is damage in any version.
-    pub(crate) fn beyond(&self, version: u8, what: String) -> Error {
-        if version > self.latest {
-            Error::Newer(format!("{what}, in format version {version}"))
-        } else {
-            Error::Format(what)
-        }
+        // The header is as long as a record, so it makes up for the one more.
+        let holds = |size: u64| len.is_multiple_of(size) && i64::from(next) <= (len / size) as i64;
+        if (longer || later) && holds(size as u64) { Error::Newer(what) } else { Error::Format(what) }
     }
 }
-
-/// [`Known::beyond`] for the version of the database being opened.
-pub(crate) type Beyond<'a> = &'a dyn Fn(String) -> Error;
 
 /// A file of records numbered from 1, after a header of its own, of which the
 /// first `N` bytes are read. A record may be longer in the file (`stride`):
@@ -93,12 +83,11 @@ impl<const N: usize> RecordFile<N> {
         file.read_into(0, &mut header)?;
         let stated = stated(&header);
         let (stride, size) = (stated.size, stated.size as u64);
-        let whole = size > 0 && len.is_multiple_of(size);
         if !known.sizes.contains(&stride) {
-            return Err(known.refuse(name, stated, whole));
+            return Err(known.refuse(name, stated, len));
         }
         debug_assert!(stride >= N, "a record of {stride} bytes, of which {N} are read");
-        if !whole {
+        if !len.is_multiple_of(size) {
             return Err(not_whole(stride));
         }
         let count = u32::try_from(len / size - 1)

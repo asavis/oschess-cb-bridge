@@ -10,7 +10,6 @@ use std::path::PathBuf;
 
 use crate::bytes::Fields;
 use crate::file::DbFile;
-use crate::recordfile::Beyond;
 use crate::{Error, Result};
 
 const HEADER: usize = 32;
@@ -24,31 +23,21 @@ pub(super) struct Wide {
 }
 
 impl Wide {
-    /// Opens `.cbj`; `beyond` is the error of a header that states more than
-    /// is known.
-    pub(super) fn open(path: PathBuf, beyond: Beyond) -> Result<Self> {
-        let needed = |what: &str| format!(".cbj: {what}; a .cbg or .cba over 4 GiB needs its offsets");
-        let bad = |what: &str| Error::Format(needed(what));
+    pub(super) fn open(path: PathBuf) -> Result<Self> {
+        let bad = |what: &str| Error::Format(format!(".cbj: {what}; a .cbg or .cba over 4 GiB needs its offsets"));
         let file = match DbFile::open(path) {
             Ok(f) => f,
             Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(bad("missing")),
             Err(e) => return Err(e),
         };
-        let len = file.size()?;
-        if len < HEADER as u64 {
+        if file.size()? < HEADER as u64 {
             return Err(bad("shorter than its header"));
         }
         let mut h = [0u8; HEADER];
         file.read_into(0, &mut h)?;
         let (record, count) = (h.le_i32::<4>(), h.le_i32::<8>());
-        if i64::from(record) < MIN_RECORD as i64 {
+        if i64::from(record) < MIN_RECORD as i64 || record > 4096 {
             return Err(bad(&format!("record size {record} holds no 64-bit offsets")));
-        }
-        if record > 4096 {
-            // A later version's, in a file that holds the records it counts.
-            let what = format!("record size {record}");
-            let whole = u64::try_from(count).is_ok_and(|count| HEADER as u64 + record as u64 * count <= len);
-            return Err(if whole { beyond(needed(&what)) } else { bad(&what) });
         }
         Ok(Wide { file, record: record as u64, count: count.max(0) as u32 })
     }

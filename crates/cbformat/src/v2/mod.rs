@@ -42,8 +42,8 @@ pub const HEADER_RECORD_SIZE: usize = 192;
 /// writes: 16 more at its end, not read (`docs/format-notes.md`).
 pub const RECORD_SIZES: [usize; 2] = [HEADER_RECORD_SIZE, 208];
 /// The latest format version examined. A later one is not refused for its
-/// number: a database the reader can open is read, and one it cannot is
-/// [`Error::Newer`] rather than damaged.
+/// number, only for a record length not known, which is then
+/// [`Error::Newer`] rather than damage.
 pub const LATEST_VERSION: u8 = 6;
 /// What the reader knows of the format's versions.
 const KNOWN: Known = Known { sizes: &RECORD_SIZES, latest: LATEST_VERSION };
@@ -82,15 +82,15 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let stem = file::stem(path.as_ref(), "2cbh");
         let with = |ext: &str| file::with_extension(&stem, ext);
-        let stated =
-            |header: &[u8; HEADER_RECORD_SIZE]| Stated { size: header.le_u16::<0x0a>().into(), version: header[0x0d] };
-        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", &KNOWN, stated)?;
-        let format_version = stated(&header).version;
+        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", &KNOWN, |header| Stated {
+            size: header.le_u16::<0x0a>().into(),
+            version: header[0x0d],
+            next: header.le_i32::<0x10>(),
+        })?;
         let moves = DbFile::open(with(".2cbg"))?;
         let annotations = DbFile::open_optional(with(".2cba"))?;
-        let beyond = |what| KNOWN.beyond(format_version, what);
-        let entities = Entities::new(DbFile::open(with(".2lid"))?, &beyond)?;
-        Ok(Database { stem, headers, moves, annotations, entities, format_version })
+        let entities = Entities::new(DbFile::open(with(".2lid"))?)?;
+        Ok(Database { stem, headers, moves, annotations, entities, format_version: header[0x0d] })
     }
 
     pub fn stem(&self) -> &Path {

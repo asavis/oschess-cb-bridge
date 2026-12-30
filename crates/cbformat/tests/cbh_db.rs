@@ -210,57 +210,42 @@ fn damaged_files_are_refused() {
     let mut cbh = original(".cbh");
     cbh[4] = 47;
     with(".cbh", cbh, &refused);
-    // Whole records longer than the known ones, or a later version beside an
-    // entity file whose header states more than known, are a newer format
-    // rather than damage (#418).
+    // Whole records longer than the known ones, as many as the header counts,
+    // are a newer format rather than damage (#418).
     let newer = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Newer(_))));
     let damaged = |r: cbformat::Result<Database>| assert!(matches!(r, Err(Error::Format(_))));
-    let mut cbh = original(".cbh");
-    cbh[4] = 48;
-    cbh.resize(cbh.len().next_multiple_of(48), 0);
-    with(".cbh", cbh, &newer);
-    let mut cbp = original(".cbp");
-    cbp[8] ^= 1;
-    // An entity file of `len` bytes with records of `data` bytes and `extra`
-    // more in its header.
-    let entity = |data: i32, extra: i32, len: usize| {
-        let mut b = original(".cbp")[..28].to_vec();
-        b[0x0c..0x10].copy_from_slice(&data.to_le_bytes());
-        b[0x18..0x1c].copy_from_slice(&extra.to_le_bytes());
-        b.resize(len.max(28), 0);
-        b[..len].to_vec()
-    };
-    let known = original(".cbh");
-    let mut later = known.clone();
-    later[5] = 6;
-    for (cbh, more) in [(&known, &damaged as &dyn Fn(_)), (&later, &newer)] {
-        std::fs::write(path(".cbh"), cbh).unwrap();
-        for (data, extra, header) in [(70_000, 4, 32), (70_000, 0, 28), (100, 8, 36)] {
-            with(".cbp", entity(data, extra, header), more);
-            with(".cbp", entity(data, extra, header - 1), &damaged);
-        }
-        for len in 28..=32 {
-            with(".cbp", entity(0, 4, len), &damaged);
-        }
-        // Two whole records, then the last cut short.
-        with(".cbp", entity(70_000, 4, 32 + 2 * 70_009), more);
-        with(".cbp", entity(70_000, 4, 32 + 2 * 70_009 - 1), &damaged);
-        for (data, extra) in [(-1, 4), (100, -1), (100, 3), (100, i32::MAX), (70_000, 3), (70_000, -1), (-1, 8)] {
-            with(".cbp", entity(data, extra, 40), &damaged);
-        }
-        for bytes in [Vec::new(), cbp[..27].to_vec(), vec![0; 40], cbp.clone()] {
-            with(".cbp", bytes, &damaged);
-        }
-        with(".cbp", entity(100, 4, 32), &|r| assert!(r.is_ok()));
+    let mut longer = original(".cbh");
+    longer[4] = 48;
+    longer.resize(5 * 48, 0);
+    for version in [1, 6] {
+        longer[5] = version;
+        with(".cbh", longer.clone(), &newer);
+        with(".cbh", longer[..5 * 48 - 1].to_vec(), &damaged);
+        with(".cbh", longer[..4 * 48].to_vec(), &damaged);
+        // The next id is stated twice.
+        let mut again = longer.clone();
+        again[0x28..0x2c].copy_from_slice(&5u32.to_be_bytes());
+        with(".cbh", again.clone(), &newer);
+        again[0x2b] = 6;
+        with(".cbh", again, &damaged);
     }
-    // So is a record length too short for the header.
+    // A record length too short for the header is damage in a later version
+    // too, and so is an entity file that is; the known length is read.
+    let mut later = original(".cbh");
+    later[5] = 6;
     for size in [0, 1, 2, 23] {
         let mut short = later[..46].to_vec();
         short[4] = size;
         with(".cbh", short, &damaged);
     }
+    with(".cbh", later.clone(), &|r| assert_eq!(r.unwrap().format_version(), 6));
+    let known = original(".cbh");
+    std::fs::write(path(".cbh"), later).unwrap();
+    with(".cbp", vec![0; 40], &damaged);
     std::fs::write(path(".cbh"), known).unwrap();
     // An error names an entity file by its extension: its name is the user's.
+    let mut cbp = original(".cbp");
+    cbp[8] ^= 1;
     with(".cbp", cbp, &|r| assert_eq!(r.err().unwrap().to_string(), "format error: .cbp: bad magic"));
     // An entity file with a bad magic number, a tiny record, or missing.
     let mut cbp = original(".cbp");
@@ -365,25 +350,8 @@ fn a_move_file_over_4_gib_is_read_through_cbj() {
     // A record too short for the offsets refuses the database.
     let mut short = cbj(far);
     short[4..8].copy_from_slice(&20i32.to_le_bytes());
-    std::fs::write(path(".cbj"), &short).unwrap();
+    std::fs::write(path(".cbj"), short).unwrap();
     assert!(Database::open(f.base()).is_err());
-    // In a later version it is damage still, and one longer than known is not.
-    let mut cbh = std::fs::read(path(".cbh")).unwrap();
-    cbh[5] = 12;
-    std::fs::write(path(".cbh"), cbh).unwrap();
-    assert!(matches!(Database::open(f.base()), Err(Error::Format(_))));
-    // It has to hold the record it counts.
-    short[4..8].copy_from_slice(&5000i32.to_le_bytes());
-    for (len, whole) in [(32, false), (32 + 120, false), (32 + 4999, false), (32 + 5000, true)] {
-        short.resize(len, 0);
-        std::fs::write(path(".cbj"), &short).unwrap();
-        let e = Database::open(f.base()).err().unwrap();
-        assert_eq!(matches!(e, Error::Newer(_)), whole, "{len} bytes: {e}");
-        assert!(whole || matches!(e, Error::Format(_)), "{len} bytes: {e}");
-    }
-    short[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-    std::fs::write(path(".cbj"), &short).unwrap();
-    assert!(matches!(Database::open(f.base()), Err(Error::Format(_))));
 }
 
 /// A tournament's type byte, at 0x4a of its `.cbt` record (#268), keeps its
