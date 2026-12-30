@@ -85,7 +85,7 @@ impl Database {
         let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", &KNOWN, |header| Stated {
             size: header.le_u16::<0x0a>().into(),
             version: header[0x0d],
-            next: header.le_i32::<0x10>(),
+            next: Some(header.le_i32::<0x10>()),
         })?;
         let moves = DbFile::open(with(".2cbg"))?;
         let annotations = DbFile::open_optional(with(".2cba"))?;

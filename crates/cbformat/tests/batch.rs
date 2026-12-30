@@ -348,19 +348,34 @@ fn a_later_format_is_told_apart_from_damage() {
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(error(&later), Error::Io(..)));
 
-    // A length that makes whole records, but fewer than the header counts by
-    // its next id, is damage: 15 times 208 bytes are 13 times 240.
-    for (version, count, size, holds) in [(6, 14, 240u16, 12), (7, 14, 240, 12), (7, 0, 208 + 16, 0)] {
-        let f = builder(count, 0).format(version, &[0; 16]).write(&format!("count-{version}-{count}"));
-        let path = f.dir().join("db.2cbh");
-        let mut bytes = std::fs::read(&path).unwrap();
+    // A length that makes whole records, but not as many as the header counts
+    // by its next id, is damage: 15 times 208 bytes are 13 times 240.
+    let path = empty.dir().join("db.2cbh");
+    let stated = |version: u8, size: u16, records: usize, next: i32| {
+        let mut bytes = one[..192].to_vec();
         bytes[0x0a..0x0c].copy_from_slice(&size.to_le_bytes());
-        bytes.resize(usize::from(size) * (holds + 1), 0);
-        for (next, whole) in [(holds as i32 + 2, false), (i32::MAX, false), (holds as i32 + 1, true), (0, true)] {
-            bytes[0x10..0x14].copy_from_slice(&next.to_le_bytes());
-            std::fs::write(&path, &bytes).unwrap();
-            if whole { newer(&f, &format!("record size {size}")) } else { damaged(&f) }
+        bytes[0x0d] = version;
+        bytes[0x10..0x14].copy_from_slice(&next.to_le_bytes());
+        bytes.resize(usize::from(size) * (records + 1), 0);
+        std::fs::write(&path, bytes).unwrap();
+    };
+    for (version, size, records) in [(6, 240, 12), (7, 240, 12), (7, 224, 0), (7, 200, 3)] {
+        let next = records as i32 + 1;
+        stated(version, size, records, next);
+        newer(&empty, &format!("record size {size} in format version {version}"));
+        for wrong in [next + 1, next - 1, 0, -1, -next, next | i32::MIN, i32::MAX, 15] {
+            stated(version, size, records, wrong);
+            damaged(&empty);
         }
+    }
+    // The length and the version are signed.
+    for (version, size, whole) in [(6, 0x7fff, true), (6, 0x8000, false), (6, 0xffff, false)] {
+        stated(version, size, 0, 1);
+        if whole { newer(&empty, "record size 32767") } else { damaged(&empty) }
+    }
+    for (version, whole) in [(0x7f, true), (0x80, false), (0xff, false)] {
+        stated(version, 200, 0, 1);
+        if whole { newer(&empty, "in format version 127") } else { damaged(&empty) }
     }
 
     // A later version whose records have a known length is read, and nothing

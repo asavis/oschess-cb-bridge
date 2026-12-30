@@ -53,15 +53,19 @@ It does not refuse a version for its number: a later one whose records have a
 known length is read, as version 6 would have been without the 16 bytes. A
 length it does not know makes a newer format rather than damage (#418) when the
 version is over 6 and the length over 192, or the length is over 208 in any
-version, if the rest of the header agrees: the file is made up of whole records
-of that length, and holds as many as the `int` at 0x10 counts, the id of the
-next game. That id is the record count plus 1, as the description gives it, in
-all 323 version 5 databases examined. This is an inference, as a damaged length
-can still pass for a newer one. Only the header file is judged: a database
-whose other files the reader refuses is damaged, whatever its version. The
-classic reader does the same over version 5 and 46 bytes, by the ids at 0x06
-and 0x28; in the 251 classic databases examined the first is the record count
-plus 1, and the second is that or 0.
+version, and the header fits the file: the file is the header and as many
+records of that length as the `int` at 0x10 says, the id of the next game. That
+id is the record count plus 1, as the description gives it, in all 323 version 5
+databases examined. A length or version that is negative, both being signed, is
+damage. This is an inference, as a damaged version can still pass for a later
+one. Only the header file is judged: a database whose other files the reader
+refuses is damaged, whatever its version.
+
+The classic reader does the same over version 5 and 46 bytes, by the id at 0x06.
+In the 251 classic databases examined it is the record count plus 1, the id at
+0x28 is the same or 0, and the bytes of the header in use, at 0x01, are 44 or
+36; a header with another id at 0x28, or with more bytes in use than a record
+has, is damage.
 
 `.2cbg` and `.2cba` records are framed as before, and `.2lid` holds two more
 types of entity after the game tags, which the reader passes over. The strings

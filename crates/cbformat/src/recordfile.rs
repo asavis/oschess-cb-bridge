@@ -19,32 +19,35 @@ pub(crate) struct Known {
 }
 
 /// What a header file states of its own format: how long a record is, the
-/// version number, and the id the next game to be added gets, which is one
-/// more than the records there are.
+/// version number, and the id the next game to be added gets, `None` where the
+/// header contradicts itself.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) size: usize,
     pub(crate) version: u8,
-    pub(crate) next: i32,
+    pub(crate) next: Option<i32>,
 }
 
 impl Known {
     /// Why a file `name` of `len` bytes is refused that states a record length
     /// not known. A later version, or records longer than any known, say that
     /// ChessBase changed the format, as version 6 did (`docs/format-notes.md`),
-    /// but only where the rest of the header agrees, as damage can leave any
-    /// number there: the file is made up of records of that length, holds as
-    /// many as it counts, and none is shorter than the shortest known, as the
-    /// format has only grown.
+    /// but only where the header fits the file, as damage can leave any number
+    /// there: the file is the header and as many records of that length as the
+    /// next id says, and the length is over the shortest known, as the format
+    /// has only grown. A length or a version that is negative as the format
+    /// reads them, signed, is none.
     fn refuse(&self, name: &str, stated: Stated, len: u64) -> Error {
         let Stated { size, version, next } = stated;
         let sizes = self.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(" or ");
         let what = format!("{name} record size {size} in format version {version}, expected {sizes}");
         let longer = self.sizes.iter().all(|&known| size > known);
         let later = version > self.latest && self.sizes.iter().any(|&known| size > known);
-        // The header is as long as a record, so it makes up for the one more.
-        let holds = |size: u64| len.is_multiple_of(size) && i64::from(next) <= (len / size) as i64;
-        if (longer || later) && holds(size as u64) { Error::Newer(what) } else { Error::Format(what) }
+        let signed = size <= i16::MAX as usize && version <= i8::MAX as u8;
+        // The header is as long as a record, and the next id is one more than
+        // the records.
+        let fits = || next.is_some_and(|next| i64::from(next) * size as i64 == len as i64);
+        if (longer || later) && signed && fits() { Error::Newer(what) } else { Error::Format(what) }
     }
 }
 

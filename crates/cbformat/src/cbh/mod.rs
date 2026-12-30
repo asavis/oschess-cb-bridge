@@ -114,11 +114,12 @@ impl Database {
             debug_assert!(READ.contains(&ext), "the classic reader opens {ext}, which cbh::READ does not list");
             file::with_extension(&stem, ext)
         };
-        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, |header| Stated {
-            size: header.be_u16::<0x03>().into(),
-            version: header[0x05],
+        let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, |header| {
+            let (used, size) = (header.be_u16::<0x01>(), header.be_u16::<0x03>());
             // Stated twice; the second is 0 in some databases.
-            next: header.be_i32::<0x06>().max(header.be_i32::<0x28>()),
+            let (next, again) = (header.be_i32::<0x06>(), header.be_i32::<0x28>());
+            let sound = used <= size && (again == 0 || again == next);
+            Stated { size: size.into(), version: header[0x05], next: sound.then_some(next) }
         })?;
         let moves = DbFile::open(with(".cbg"))?;
         let annotations = DbFile::open_optional(with(".cba"))?;

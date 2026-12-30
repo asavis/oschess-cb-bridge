@@ -222,12 +222,26 @@ fn damaged_files_are_refused() {
         with(".cbh", longer.clone(), &newer);
         with(".cbh", longer[..5 * 48 - 1].to_vec(), &damaged);
         with(".cbh", longer[..4 * 48].to_vec(), &damaged);
-        // The next id is stated twice.
-        let mut again = longer.clone();
-        again[0x28..0x2c].copy_from_slice(&5u32.to_be_bytes());
-        with(".cbh", again.clone(), &newer);
-        again[0x2b] = 6;
-        with(".cbh", again, &damaged);
+        // The next id is stated twice, the second time perhaps as 0, and the
+        // header states how many of its own bytes are in use.
+        let stated = |used: u16, next: i32, again: i32| {
+            let mut b = longer.clone();
+            b[1..3].copy_from_slice(&used.to_be_bytes());
+            b[6..10].copy_from_slice(&next.to_be_bytes());
+            b[0x28..0x2c].copy_from_slice(&again.to_be_bytes());
+            b
+        };
+        for (used, next, again) in [(44, 5, 5), (44, 5, 0), (36, 5, 0), (48, 5, 5)] {
+            with(".cbh", stated(used, next, again), &newer);
+        }
+        for (next, again) in
+            [(5, 6), (5, 4), (5, -1), (6, 5), (4, 5), (0, 5), (-1, 5), (0, 0), (-1, -1), (6, 6), (4, 0)]
+        {
+            with(".cbh", stated(44, next, again), &damaged);
+        }
+        for used in [49, 0xffff] {
+            with(".cbh", stated(used, 5, 5), &damaged);
+        }
     }
     // A record length too short for the header is damage in a later version
     // too, and so is an entity file that is; the known length is read.
