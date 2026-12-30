@@ -5,7 +5,9 @@ them in [oschess](https://oschess.org).
 
 - **You play or coach chess:** [install the bridge](#install), a small Windows
   app. The databases and chess engines of your computer open in the library and
-  on the analysis board of oschess, and the databases are not uploaded.
+  on the analysis board of oschess, and the databases are not uploaded. On a
+  fast desktop the bridge finds all games of a player among 12.6 million in
+  [27 ms](#how-fast-it-reads-and-searches).
 - **You write chess software:** [use the reader](#use-the-reader-in-your-program),
   a Rust library with no dependency from outside this repository, or
   [`cbtool`](#command-line), its command line. The reader has decoded 12.6
@@ -26,8 +28,9 @@ the versions before it:
 | Classic | `.cbh`, `.cbg`, `.cba`, … | ChessBase before 17 |
 | PGN | `.pgn` | any program |
 
-ChessBase databases are only read, never changed. A PGN file changes only when
-you save a game into it in oschess.
+ChessBase databases are only read, never changed. The bridge changes a PGN file
+only when oschess, or another program that has the pairing code, adds, replaces
+or deletes a game in it.
 
 ## Install
 
@@ -162,14 +165,11 @@ The version 6 database above, 12.6 million games, in the bridge:
 | Find a player's games in a position | 1.6 ms |
 | Find the 1.2 million games that reach a rook ending | 111 ms |
 
-Medians of three index builds and five rounds of searches, on Linux with an AMD
-Ryzen 9 9950X3D2 (16 cores, 32 threads) and an NVMe SSD. The reading pass also
-writes the moves it played to disk, for the searches. It leaves out the 6,136
-games of Chess960, which the index does not hold. A search answers with the
-number of games found and the first 50 of them. Two things take longer the
-first time: a player's first position, 27 ms, and the first search by material
-after the index is built, one to three seconds. `cbtool profile` times your own
-database ([docs/development.md](docs/development.md#timing-the-bridge)).
+Medians, on Linux with an AMD Ryzen 9 9950X3D2 (16 cores, 32 threads) and an
+NVMe SSD. Two things take longer the first time: a player's first position,
+27 ms, and the first search by material after the index is built, one to three
+seconds. [docs/development.md](docs/development.md#the-readmes-figures) says
+what each figure covers and how to time your own database.
 
 ### Command line
 
@@ -219,50 +219,19 @@ owner's order.
 
 ### Privacy
 
-The bridge collects no information about you or your databases, and about your
-computer only what a failure report below names. It opens ChessBase databases
-read-only and changes a PGN file only when you save a game into it in oschess.
-It serves your databases only to the oschess page in a browser on the same
-computer, over the loopback address `127.0.0.1`, and only to a browser that
-holds the pairing code.
+The bridge collects no information about you, and about your databases and your
+computer only what a failure report holds. It serves your databases only to
+programs on the same computer, over the loopback addresses `127.0.0.1` and
+`::1`, and only to one that has the pairing code. Of the web pages in a browser
+it answers only oschess's own and those of sites you allow in `bridge.toml`.
 
-It goes online for these things alone. As with any connection, the server sees
-your internet address.
-
-- **Its own updates**, a minute after it starts, every six hours after that, and
-  when you ask. The Store's copy asks Windows, which asks the Microsoft Store;
-  the other copy looks at this repository's releases on GitHub. The requests
-  carry nothing about you or your databases. «Update automatically» turns the
-  automatic looks off.
-- **Stockfish**, when you ask for it, and at the same times while «Update
-  Stockfish automatically» is on: the bridge asks GitHub which release is the
-  newest and downloads the official build once it is a week old, or the build
-  named in the bridge's own release. The requests carry nothing about you or
-  your databases.
-- **WebView2**: the installer from this repository downloads Microsoft's runtime
-  from Microsoft when Windows lacks it.
-- **Failure reports** to oschess's error tracker, `glitchtip.oschess.org`. They
-  are on unless you turn off «Send failure reports» in the settings, and then
-  only those you send yourself with «Report a problem» go.
-  - The bridge sends one when something of its own fails that should not: a
-    window that does not open, a bridge that stops responding, an error in its
-    code, an engine that does not start or stops in the middle of an analysis, a
-    file of its own it cannot write. A failure that ordinary conditions explain,
-    such as no network, is not reported.
-  - A report holds what failed and where, how far and how fast a window that
-    failed had opened, the versions of the bridge, Windows and WebView2, the
-    app's language, how long the bridge had run, and the last 100 lines of its
-    log, which name no database, game, query or file of yours.
-  - It has no account, no user or computer name, and nothing it could tell you
-    apart by. Before it leaves, the bridge also takes out anything shaped like a
-    path, the names of your databases and your pairing code. The message about a
-    window that did not open shows the report's code, to quote to oschess.
-  - It waits in the `reports` folder of the data folder until it goes, at most
-    20 of them. The same failure goes at most once a day.
-
-Opening a database kept only in the cloud makes Windows download its files from
-your cloud storage, as in any program; the bridge itself connects nowhere for
-it.
+It goes online for its own updates, for Stockfish, for Microsoft's WebView2
+runtime where Windows lacks it, and to send oschess a report when something of
+its own fails. Failure reports are on until you turn off «Send failure reports»
+in the settings. A report can name your chess engine, and can say what went
+wrong with a database, which it gives by a code. It names no user, computer,
+database, game or path. [docs/privacy.md](docs/privacy.md) is the whole text:
+what goes where, when, and what turns it off.
 
 ## Legal
 
