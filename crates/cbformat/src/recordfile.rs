@@ -35,19 +35,18 @@ impl Known {
     /// but only where the header fits the file, as damage can leave any number
     /// there: the file is the header and as many records of that length as the
     /// next id says, and the length is over the shortest known, as the format
-    /// has only grown. A length or a version that is negative as the format
-    /// reads them, signed, is none.
+    /// has only grown. The version is a signed byte, and a negative one is
+    /// none.
     fn refuse(&self, name: &str, stated: Stated, len: u64) -> Error {
         let Stated { size, version, next } = stated;
         let sizes = self.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(" or ");
         let what = format!("{name} record size {size} in format version {version}, expected {sizes}");
         let longer = self.sizes.iter().all(|&known| size > known);
         let later = version > self.latest && self.sizes.iter().any(|&known| size > known);
-        let signed = size <= i16::MAX as usize && version <= i8::MAX as u8;
         // The header is as long as a record, and the next id is one more than
         // the records.
         let fits = || next.is_some_and(|next| i64::from(next) * size as i64 == len as i64);
-        if (longer || later) && signed && fits() { Error::Newer(what) } else { Error::Format(what) }
+        if (longer || later) && version <= i8::MAX as u8 && fits() { Error::Newer(what) } else { Error::Format(what) }
     }
 }
 

@@ -64,8 +64,8 @@ refuses is damaged, whatever its version.
 The classic reader does the same over version 5 and 46 bytes, by the id at 0x06.
 In the 251 classic databases examined it is the record count plus 1, the id at
 0x28 is the same or 0, and the bytes of the header in use, at 0x01, are 44 or
-36; a header with another id at 0x28, or with more bytes in use than a record
-has, is damage.
+36. A header with another id at 0x28, with more bytes in use than a record has,
+or with too few to hold its ids is damage. The length is not signed here.
 
 `.2cbg` and `.2cba` records are framed as before, and `.2lid` holds two more
 types of entity after the game tags, which the reader passes over. The strings

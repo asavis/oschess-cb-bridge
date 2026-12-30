@@ -82,10 +82,10 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let stem = file::stem(path.as_ref(), "2cbh");
         let with = |ext: &str| file::with_extension(&stem, ext);
-        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", &KNOWN, |header| Stated {
-            size: header.le_u16::<0x0a>().into(),
-            version: header[0x0d],
-            next: Some(header.le_i32::<0x10>()),
+        let (headers, header) = RecordFile::open(with(".2cbh"), ".2cbh", &KNOWN, |header| {
+            // The length is signed here, unlike in the classic format.
+            let (size, next) = (header.le_u16::<0x0a>(), header.le_i32::<0x10>());
+            Stated { size: size.into(), version: header[0x0d], next: (size <= i16::MAX as u16).then_some(next) }
         })?;
         let moves = DbFile::open(with(".2cbg"))?;
         let annotations = DbFile::open_optional(with(".2cba"))?;

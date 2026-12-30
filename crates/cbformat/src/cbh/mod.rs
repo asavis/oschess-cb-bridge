@@ -116,9 +116,10 @@ impl Database {
         };
         let (headers, header) = RecordFile::open(with(".cbh"), ".cbh", &KNOWN, |header| {
             let (used, size) = (header.be_u16::<0x01>(), header.be_u16::<0x03>());
-            // Stated twice; the second is 0 in some databases.
+            // Stated twice, each time in the bytes in use; the second is 0
+            // in some databases.
             let (next, again) = (header.be_i32::<0x06>(), header.be_i32::<0x28>());
-            let sound = used <= size && (again == 0 || again == next);
+            let sound = (0x0a..=size).contains(&used) && (again == 0 || again == next && used >= 0x2c);
             Stated { size: size.into(), version: header[0x05], next: sound.then_some(next) }
         })?;
         let moves = DbFile::open(with(".cbg"))?;

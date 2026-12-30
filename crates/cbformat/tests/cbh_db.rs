@@ -231,7 +231,7 @@ fn damaged_files_are_refused() {
             b[0x28..0x2c].copy_from_slice(&again.to_be_bytes());
             b
         };
-        for (used, next, again) in [(44, 5, 5), (44, 5, 0), (36, 5, 0), (48, 5, 5)] {
+        for (used, next, again) in [(44, 5, 5), (44, 5, 0), (36, 5, 0), (48, 5, 5), (10, 5, 0)] {
             with(".cbh", stated(used, next, again), &newer);
         }
         for (next, again) in
@@ -239,8 +239,17 @@ fn damaged_files_are_refused() {
         {
             with(".cbh", stated(44, next, again), &damaged);
         }
-        for used in [49, 0xffff] {
-            with(".cbh", stated(used, 5, 5), &damaged);
+        for (used, again) in [(0, 0), (1, 0), (5, 0), (9, 0), (36, 5), (43, 5), (49, 5), (49, 0), (0xffff, 5)] {
+            with(".cbh", stated(used, 5, again), &damaged);
+        }
+        // The length is not signed; the version is.
+        for size in [0x7fff_u16, 0x8000, 0xffff] {
+            let mut b = stated(44, 1, 1);
+            b[3..5].copy_from_slice(&size.to_be_bytes());
+            b.resize(size.into(), 0);
+            with(".cbh", b.clone(), &newer);
+            b[5] = 0x80;
+            with(".cbh", b, &damaged);
         }
     }
     // A record length too short for the header is damage in a later version
