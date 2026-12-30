@@ -1,7 +1,7 @@
 //! Where an index gets its games: the positions of each game's main line, as a
 //! small trait that each database format implements.
 
-use chesscore::{Board, Move, Piece};
+use chesscore::{Board, Move};
 
 use cbformat::game::{GameResult, RecordKind};
 use cbformat::movetable::{self, FIRST_CASTLE_960, MoveWord};
@@ -12,7 +12,8 @@ use cbformat::v2::{self, HEADER_RECORD_SIZE, MoveData, Record};
 use cbformat::view::Base;
 use cbformat::{Error, Result, cbh, pgnfile};
 
-use super::format::{MAX_PLY, NO_MOVE, Outcome, pack_move, structure};
+use super::follow::Tracker;
+use super::format::{MAX_PLY, NO_MOVE, Outcome, pack_move};
 use super::stream::{self, Departures, MAX_PLIES, SETUP_BYTES};
 use crate::store::{Head, Store};
 
@@ -54,13 +55,14 @@ pub struct Line {
     /// The home pawns in the order the line lost them.
     pub departures: Departures,
     /// The position the walk is at, noted before its move is played: its
-    /// key, its structure past [`MAX_PLY`], and its home pawns.
+    /// key and its home pawns.
     here: u64,
-    here_structure: u64,
     home: u16,
-    /// The pawns and the men the structure noted last was found for, which
-    /// it stays while they do.
-    structure_of: Option<(u64, u32)>,
+    /// The structure of the position visited last, or of the one the walk is
+    /// at, followed through the words, and whether it may have changed since
+    /// it was hashed last.
+    structure: Tracker,
+    changed: bool,
 }
 
 impl Line {
@@ -82,9 +84,9 @@ impl Line {
             setup,
             departures: Departures::default(),
             here: 0,
-            here_structure: 0,
             home: 0,
-            structure_of: None,
+            structure: Tracker::standard(),
+            changed: true,
         }
     }
 
@@ -110,20 +112,13 @@ impl Line {
         self.setup = (setup != *stream::standard_setup() || number != 1).then_some(setup);
         self.start_move = self.setup.map_or(0, |_| number);
         self.home = stream::home_pawns(board);
+        self.structure = self.setup.map_or_else(Tracker::standard, |_| Tracker::of(board));
+        self.changed = true;
     }
 
-    /// Notes the position `board` at `ply`, before its move is played.
-    fn at(&mut self, board: &Board, ply: u32) {
+    /// Notes the position `board`, before its move is played.
+    fn at(&mut self, board: &Board) {
         self.here = board.hash();
-        if ply > u32::from(MAX_PLY) {
-            // Only a pawn's move or a capture changes a structure, and each
-            // changes the pawns or the men.
-            let now = (board.pieces(Piece::Pawn), board.occupied().count_ones());
-            if self.structure_of != Some(now) {
-                self.structure_of = Some(now);
-                self.here_structure = structure(board);
-            }
-        }
         let home = stream::home_pawns(board);
         let mut left = self.home & !home;
         while left != 0 {
@@ -140,9 +135,11 @@ impl Line {
             self.reach(self.here, mv, ply as u8);
         }
         if ply > u32::from(MAX_PLY) {
-            let structure = self.here_structure;
-            if self.structures.last() != Some(&structure) && self.structures.len() < MAX_STRUCTURES {
-                self.structures.push(structure);
+            if std::mem::take(&mut self.changed) {
+                let structure = self.structure.structure();
+                if self.structures.last() != Some(&structure) && self.structures.len() < MAX_STRUCTURES {
+                    self.structures.push(structure);
+                }
             }
             if ply > u32::from(max_ply) && self.beyond.is_none() {
                 self.beyond = Some(self.structures.len().saturating_sub(1));
@@ -153,6 +150,7 @@ impl Line {
     /// Takes `word`, the move just played from the position visited last.
     fn played(&mut self, word: u16) {
         self.words.push(word);
+        self.changed |= self.structure.play(word).unwrap_or(true);
     }
 }
 
@@ -249,9 +247,9 @@ impl Workspace {
                 start_move: 0,
                 departures: Departures::default(),
                 here: 0,
-                here_structure: 0,
                 home: 0,
-                structure_of: None,
+                structure: Tracker::standard(),
+                changed: true,
             },
             lexer: Lexer::new(),
             skipped: 0,
@@ -574,7 +572,7 @@ fn walk(data: &MoveData<'_>, record: &Record, max_ply: u8, line: &mut Line) -> b
     let mut words = moves.main_line();
     let mut ply = 0u32;
     loop {
-        line.at(&board, ply);
+        line.at(&board);
         let word = if line.reads(ply) { words.next() } else { None };
         let played = word.and_then(|w| match replay::play(&mut board, w) {
             Ok(Some(mv)) => Some((w, mv)),
@@ -624,7 +622,7 @@ fn walk_classic(data: &cbh::MoveData<'_>, record: &cbh::Record, max_ply: u8, lin
     }
     begin(line, record);
     line.start(&board);
-    line.at(&board, 0);
+    line.at(&board);
     let mut main = MainLine { line, max_ply, ply: 0, pending: None, done: false };
     // Damage ends the line where it is: the positions before it are kept.
     let _ = cbh::walk_from(&moves, &start, &mut main);
@@ -668,7 +666,7 @@ impl TreeVisitor for MainLine<'_> {
             self.line.visit(mv, self.ply, self.max_ply);
             self.line.played(word);
             self.ply += 1;
-            self.line.at(after, self.ply);
+            self.line.at(after);
         }
     }
 
@@ -697,7 +695,7 @@ fn walk_pgn(text: &[u8], r: &pgnfile::Record, max_ply: u8, line: &mut Line, lexe
             }
             line.start(board);
         }
-        line.at(board, ply);
+        line.at(board);
         match mv.filter(|_| line.reads(ply)).and_then(|mv| Some((mv, replay::word_of(board, mv)?))) {
             Some((mv, word)) => {
                 line.visit(pack_move(mv), ply, max_ply);
@@ -731,7 +729,6 @@ fn begin(line: &mut Line, r: &impl Head) {
     line.setup = None;
     line.start_move = 0;
     line.departures = Departures::default();
-    line.structure_of = None;
 }
 
 pub fn outcome(r: &impl Head) -> Outcome {
@@ -769,7 +766,7 @@ mod tests {
         let mut board = Board::from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1").unwrap();
         let line = &mut work.line;
         line.start(&board);
-        line.at(&board, 0);
+        line.at(&board);
         let mut main = MainLine { line, max_ply: MAX_PLY, ply: 0, pending: None, done: false };
         let mut words = Vec::new();
         for uci in ["e1h1", "a8a1"] {
