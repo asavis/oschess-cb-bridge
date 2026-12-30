@@ -54,10 +54,11 @@ impl Hold {
     }
 
     /// Reserves `bytes` for what an answer cannot do without and is not worth
-    /// a sort order: names and sets of searches give way to it, nothing else.
+    /// a sort order: the sets of searches give way to it, and what else is made
+    /// again sooner than an order.
     pub fn reserve_sparing(bytes: usize) -> Result<Hold, Refused> {
         let mut hold = Hold(0);
-        hold.grow_past(bytes, &[SETS, NAMES])?;
+        hold.grow_past(bytes, &[SETS, SOON])?;
         Ok(hold)
     }
 
@@ -93,7 +94,7 @@ impl Hold {
     /// Reserves `more` bytes on top of those held. Everything retained gives
     /// way, what takes longest to make again last.
     pub fn grow(&mut self, more: usize) -> Result<(), Refused> {
-        self.grow_past(more, &[SETS, NAMES, ALL])
+        self.grow_past(more, &[SETS, SOON, ALL])
     }
 
     /// Reserves `more` bytes on top of those held, the caches dropping what
@@ -209,15 +210,15 @@ pub trait Evict: Send + Sync {
     /// again: they only save time, so no answer is refused for them (#422).
     fn evict_sets(&self) {}
 
-    /// Drops the tables of names, which are read again sooner than a sort
-    /// order is built.
-    fn evict_names(&self) {}
+    /// Drops the tables of names and what searches found, which are read or
+    /// found again sooner than a sort order is built.
+    fn evict_soon(&self) {}
 }
 
 /// What a cache drops at one stage of making room.
 type Stage = fn(&dyn Evict);
 const SETS: Stage = |cache| cache.evict_sets();
-const NAMES: Stage = |cache| cache.evict_names();
+const SOON: Stage = |cache| cache.evict_soon();
 const ALL: Stage = |cache| cache.evict();
 
 static CACHES: Mutex<Vec<Weak<dyn Evict>>> = Mutex::new(Vec::new());

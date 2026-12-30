@@ -217,6 +217,37 @@ fn a_list_waits_for_a_worker_once() {
     assert!(matches!(found, Err(SearchError::WorkersBusy)), "{found:?}");
 }
 
+/// A sorted list with no room for its order beside what it found is found again
+/// once the order is built, and only then: not where the order was kept from
+/// the start, nor in number order, which needs none (#422).
+#[test]
+fn a_list_with_no_room_is_found_again_beside_its_order() {
+    struct Full {
+        key: u64,
+        asked: std::cell::Cell<u32>,
+    }
+    impl Position for Full {
+        fn key(&self) -> u64 {
+            self.key
+        }
+        fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+            self.asked.set(self.asked.get() + 1);
+            let members = Members::new(12)?;
+            assert!(members.insert(7));
+            if self.asked.get() == 1 { Err(SearchError::Busy) } else { Ok(members) }
+        }
+    }
+    let f = fixture("search-found-again", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    let date = search::query::Sort::parse("date");
+    for (key, sort, answered) in [(1, None, false), (2, date, true), (3, date, false)] {
+        let full = Full { key, asked: Default::default() };
+        let found = search::select_position(&db, &idx, None, None, sort, &full).map(|found| found.2);
+        assert_eq!((found.ok(), full.asked.get()), (answered.then_some(1), 1 + u32::from(answered)), "list {key}");
+    }
+}
+
 /// The numbers and the count before the search that `q` in `position` selects.
 fn in_position(db: &Base, idx: &Indexes, q: &str, position: &Found<'_>) -> (Vec<u32>, u64) {
     let found = unbusy(|| search::select_position(db, idx, Some(q), None, None, position)).unwrap();

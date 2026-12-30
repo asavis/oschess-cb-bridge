@@ -208,6 +208,12 @@ impl Indexes {
         Ok(Held::new(keys, hold))
     }
 
+    /// Whether the records in `sort` order are kept.
+    fn has_order(&self, sort: Sort) -> bool {
+        let slot = lock(&self.orders).get(&sort).cloned();
+        slot.is_some_and(|slot| lock(&slot).is_some())
+    }
+
     /// Every record number in `sort` order.
     fn order<S: Store>(&self, db: &S, ctl: &Control<'_>, sort: Sort) -> Result<Numbers, SearchError> {
         let slot = lock(&self.orders).entry(sort).or_default().clone();
@@ -270,11 +276,8 @@ impl Evict for Indexes {
         if let Ok(orders) = self.orders.try_lock() {
             orders.values().for_each(|slot| clear(slot));
         }
-        if let Ok(mut results) = self.results.try_lock() {
-            results.clear();
-        }
         self.evict_sets();
-        self.evict_names();
+        self.evict_soon();
         clear(&self.counts);
         clear(&self.player_ranks);
         clear(&self.annotator_ranks);
@@ -291,7 +294,10 @@ impl Evict for Indexes {
         }
     }
 
-    fn evict_names(&self) {
+    fn evict_soon(&self) {
+        if let Ok(mut results) = self.results.try_lock() {
+            results.clear();
+        }
         [&self.players, &self.tournaments, &self.annotators, &self.titles].into_iter().for_each(clear);
     }
 }
@@ -438,19 +444,28 @@ fn selected<S: Store>(
         }
         return Ok((Selection::Numbers(numbers), sort, games));
     }
-    let (numbers, games) = match position {
-        None => (search(db, idx, &ctl, &query, sort)?, 0),
-        Some(position) => {
-            let (members, games) = match query.terms.is_empty() {
-                true => {
-                    let members = position.games(cancel)?;
-                    let games = members.count();
-                    (members, games)
-                }
-                false => games_among(db, idx, &ctl, (&query, q), position)?,
-            };
-            (members_in(db, idx, &ctl, &members, members.count(), sort)?, games)
+    let find = || {
+        let Some(position) = position else { return Ok((search(db, idx, &ctl, &query, sort)?, 0)) };
+        let (members, games) = match query.terms.is_empty() {
+            true => {
+                let members = position.games(cancel)?;
+                let games = members.count();
+                (members, games)
+            }
+            false => games_among(db, idx, &ctl, (&query, q), position)?,
+        };
+        Ok((members_in(db, idx, &ctl, &members, members.count(), sort)?, games))
+    };
+    let ordered = sort.key == SortKey::Number || idx.has_order(sort);
+    let (numbers, games) = match find() {
+        // A sort order takes the most room while it is built: where there was
+        // none beside what was found, it is built alone, and all is found
+        // again beside the order kept.
+        Err(SearchError::Busy) if !ordered => {
+            idx.order(db, &ctl, sort)?;
+            find()?
         }
+        found => found?,
     };
     // What was found with nothing left to look at, after a wait for a worker
     // for example, stopped nowhere: a request superseded meanwhile gets its

@@ -193,6 +193,29 @@ fn a_kept_order_is_not_evicted_for_a_set() {
         drop(taken);
     }
 
+    // Room for a sort order to be built, but not beside the games of a
+    // position: it is built alone, and they are found again.
+    const BUILD: usize = RECORDS as usize * 12 + BATCH_BYTES;
+    let half = Found { games: 1..=RECORDS / 2, records: RECORDS, room: 0, counts: 0, scans: true };
+    let list = |sort, position| {
+        search::select_position(&db, &idx, None, None, sort, position).map(|found| numbers(found.0).len()).unwrap()
+    };
+    evict_all();
+    let taken = Hold::reserve_quietly(budget() - held() - BUILD - 2 * SET).unwrap();
+    assert_eq!(list(date, &half), RECORDS as usize / 2);
+    drop(taken);
+
+    // A list found before gives way to finding a position's games, and the
+    // order stays.
+    evict_all();
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    assert_eq!(list(None, &half), RECORDS as usize / 2);
+    let taken = Hold::reserve_quietly(budget() - held() - SET).unwrap();
+    let before = idx.scanned();
+    let position = Found { games: 1..=52, records: RECORDS, room: 1 << 20, counts: 0, scans: false };
+    assert_eq!((list(date, &position), idx.scanned() - before), (52, 0), "the order stays");
+    drop(taken);
+
     // Not quite room for the position's set beside the names, which go first.
     drop(search::select(&db, &idx, Some("white:Missing"), None, date).unwrap());
     let taken = Hold::reserve_quietly(budget() - held() - SET + 64).unwrap();
