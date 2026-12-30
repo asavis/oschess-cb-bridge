@@ -99,8 +99,8 @@ from this repository; it needs Rust 1.98.1 or later:
 cargo add cbformat --git https://github.com/asavis/oschess-cb-bridge
 ```
 
-This prints every game of a database as PGN, with its variations and
-annotations:
+This prints every game of a database as PGN to read, with its variations and
+its comments in one language:
 
 ```rust,no_run
 use cbformat::Limits;
@@ -120,6 +120,11 @@ fn main() -> cbformat::Result<()> {
     Ok(())
 }
 ```
+
+That form leaves out the comments in other languages and what PGN has no usual
+form for, such as the time spent on a move. To keep every annotation, pass
+`Options { full: true, ..Options::default() }`, which writes the rest as
+`[%…]` commands ([docs/api.md](docs/api.md#the-full-form) lists them).
 
 `Base` also gives a game's players and tournament, its move tree and its
 annotations as data, and reads many games at once with `batch`. The interface
