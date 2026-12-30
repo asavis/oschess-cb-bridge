@@ -195,9 +195,10 @@ pub trait Position {
     /// shared workers; `Superseded` once `cancel` is.
     fn games(&self, cancel: &Cancel) -> Result<Members, SearchError>;
 
-    /// How many games the position is known to have, before they are found.
-    fn at_least(&self) -> Result<u64, SearchError> {
-        Ok(0)
+    /// Whether finding the position's games scans every game of the database,
+    /// which [`Position::among`] may save.
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(false)
     }
 
     /// The position's games among `selected`, and how many it has in all,

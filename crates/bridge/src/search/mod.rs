@@ -461,15 +461,19 @@ fn selected<S: Store>(
     Ok((Selection::Numbers(numbers), sort, games))
 }
 
-/// Games of a position up to which each is tested against a search whose set
-/// is not kept, in less time than a pass over the database takes to find it.
+/// Games of a position up to which each is read and tested on its own, in
+/// less time than a pass over the database takes to come by it.
 const TESTED: u64 = 1024;
 
 /// The games of `position` that `query` matches, whose text as read is `key`,
-/// and how many the position has in all. The set of the search is asked for
-/// where it is kept, or where the position has more than [`TESTED`] games:
-/// first when the position is known to, as it may save a scan of every game.
-/// The games of any other position are read and tested one by one.
+/// and how many the position has in all.
+///
+/// The set of a search is used where it is kept. It is made here only for a
+/// search that selects few games, one player's for example, in a position
+/// whose games a scan of every game finds, which the set then saves, here
+/// and in the next positions (#422). To make it takes a test of every record,
+/// which for a term of several values can cost more than the scan. Any other
+/// search is tested on the position's games alone.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -477,29 +481,60 @@ fn games_among<S: Store>(
     (query, key): (&Query, &str),
     position: &dyn Position,
 ) -> Result<(Members, u64), SearchError> {
-    let set = match idx.set(key) {
-        None if position.at_least()? > TESTED => Some(set_of(db, idx, ctl, query, key)?),
-        kept => kept,
+    if let Some(set) = idx.set(key) {
+        return games_in(&set, position, ctl.cancel);
+    }
+    let found = match position.scans()? {
+        true => None,
+        false => Some(position.games(ctl.cancel)?),
     };
-    if let Some(set) = &set
-        && let Some(found) = position.among(set, ctl.cancel)?
-    {
+    if let Some(none) = found.as_ref().filter(|members| members.count() == 0) {
+        return Ok((Members::new(none.words())?, 0));
+    }
+    let quick = query.terms.iter().all(|term| term.values.len() == 1);
+    with_matcher(db, idx, ctl, query, |matcher| {
+        if found.is_none() && quick && selects_few(db, matcher)? {
+            return games_in(&*kept(db, idx, ctl, matcher, key)?, position, ctl.cancel);
+        }
+        let mut members = found.map_or_else(|| position.games(ctl.cancel), Ok)?;
+        let games = members.count();
+        if games > TESTED {
+            return Ok((marked(db, ctl, matcher, Some(&members))?, games));
+        }
+        members.try_retain(|n| match ctl.cancel.is_cancelled() {
+            true => Err(SearchError::Superseded),
+            false => Ok(matcher.matches(&db.record(n)?)),
+        })?;
+        Ok((members, games))
+    })
+}
+
+/// The games of `position` in `set`, and how many it has in all.
+fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(Members, u64), SearchError> {
+    if let Some(found) = position.among(set, cancel)? {
         return Ok(found);
     }
-    let mut members = position.games(ctl.cancel)?;
+    let mut members = position.games(cancel)?;
     let games = members.count();
-    match set {
-        Some(set) => members.intersect(&set),
-        None if games > TESTED => members.intersect(&*set_of(db, idx, ctl, query, key)?),
-        None if games > 0 => with_matcher(db, idx, ctl, query, |matcher| {
-            members.try_retain(|n| match ctl.cancel.is_cancelled() {
-                true => Err(SearchError::Superseded),
-                false => Ok(matcher.matches(&db.record(n)?)),
-            })
-        })?,
-        None => {}
-    }
+    members.intersect(set);
     Ok((members, games))
+}
+
+/// Records tested to tell how many a search selects.
+const SAMPLE: u32 = 256;
+
+/// Whether the search of `matcher` seems to select at most one record in 32,
+/// by a sample spread over the database: always the same records, whose
+/// headers are soon in the system's cache. Their distance is odd, as every
+/// other record may be of a kind. A wrong guess costs time alone.
+fn selects_few<S: Store>(db: &S, matcher: &scan::Matcher<'_>) -> Result<bool, SearchError> {
+    let (mut tested, mut found) = (0, 0);
+    let step = (db.record_count() / SAMPLE) | 1;
+    for n in (1..=db.record_count()).step_by(step as usize) {
+        tested += 1;
+        found += u32::from(matcher.matches(&db.record(n)?));
+    }
+    Ok(found * 32 <= tested)
 }
 
 /// Numbers of a set or of a sort order that a worker passes at a time.
@@ -682,7 +717,7 @@ fn matching_in<S: Store>(db: &S, idx: &Indexes, q: &str) -> Result<Option<Arc<Me
 
 /// The records `query` selects, whose text as read is `key`
 /// ([`query::read`]): the set kept under that text, else found by one pass
-/// and kept with the latest [`KEPT_SETS`].
+/// and kept.
 fn set_of<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -690,10 +725,22 @@ fn set_of<S: Store>(
     query: &Query,
     key: &str,
 ) -> Result<Arc<Members>, SearchError> {
-    if let Some(set) = idx.set(key) {
-        return Ok(set);
+    match idx.set(key) {
+        Some(set) => Ok(set),
+        None => with_matcher(db, idx, ctl, query, |matcher| kept(db, idx, ctl, matcher, key)),
     }
-    let set = Arc::new(marked(db, idx, ctl, query)?);
+}
+
+/// The records `matcher` matches as a set, found by one pass and kept under
+/// `key` with the latest [`KEPT_SETS`].
+fn kept<S: Store>(
+    db: &S,
+    idx: &Indexes,
+    ctl: &Control<'_>,
+    matcher: &scan::Matcher<'_>,
+    key: &str,
+) -> Result<Arc<Members>, SearchError> {
+    let set = Arc::new(marked(db, ctl, matcher, None)?);
     let mut sets = lock(&idx.sets);
     sets.push_back((key.to_string(), Arc::clone(&set)));
     while sets.len() > KEPT_SETS {
@@ -702,22 +749,26 @@ fn set_of<S: Store>(
     Ok(set)
 }
 
-/// The records `query` matches as a set, found by one pass: each worker marks
-/// those of its range, which it reads in number order, a word at a time.
-fn marked<S: Store>(db: &S, idx: &Indexes, ctl: &Control<'_>, query: &Query) -> Result<Members, SearchError> {
+/// The records `matcher` matches, of those in `among` when given, as a set
+/// found by one pass: each worker marks those of its range, which it reads in
+/// number order, a word at a time.
+fn marked<S: Store>(
+    db: &S,
+    ctl: &Control<'_>,
+    matcher: &scan::Matcher<'_>,
+    among: Option<&Members>,
+) -> Result<Members, SearchError> {
     let set = Members::new(db.record_count() as usize + 1)?;
-    with_matcher(db, idx, ctl, query, |matcher| {
-        scan::scan(db, ctl, |_| Ok(Adding::to(&set)), &Marking(matcher), |_| {}).map(drop)
-    })?;
+    scan::scan(db, ctl, |_| Ok(Adding::to(&set)), &Marking(matcher, among), |_| {})?;
     Ok(set)
 }
 
-/// Marks the records a query matches in a set.
-struct Marking<'m, 'a>(&'m scan::Matcher<'a>);
+/// Marks the records a query matches in a set, of those in another when given.
+struct Marking<'m, 'a>(&'m scan::Matcher<'a>, Option<&'m Members>);
 
 impl<'s> scan::Visit<Adding<'s>> for Marking<'_, '_> {
     fn visit(&self, marks: &mut Adding<'s>, r: &impl Head) -> Result<(), SearchError> {
-        if self.0.matches(r) {
+        if self.1.is_none_or(|among| among.contains(r.id())) && self.0.matches(r) {
             marks.add(r.id());
         }
         Ok(())
@@ -769,7 +820,7 @@ fn search<S: Store>(
     sort: Sort,
 ) -> Result<Held<Vec<u32>>, SearchError> {
     if sort.key != SortKey::Number {
-        let set = marked(db, idx, ctl, query)?;
+        let set = with_matcher(db, idx, ctl, query, |matcher| marked(db, ctl, matcher, None))?;
         return members_in(db, idx, ctl, &set, set.count(), sort);
     }
     let found = Mutex::new(Hold::default());

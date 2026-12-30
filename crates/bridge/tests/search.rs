@@ -133,17 +133,17 @@ fn a_search_set_is_found_once_and_kept_with_the_latest() {
     assert_eq!(after.iter().collect::<Vec<_>>(), [7, 10]);
 }
 
-/// A position of the records `games`, known to have `known` of them before
-/// they are found, and found after `before` ran.
+/// A position of the records `games`, found after `before` ran, by a scan of
+/// every game when `scans`.
 struct Found<'a> {
     games: &'a [u32],
-    known: u64,
+    scans: bool,
     before: &'a dyn Fn(),
 }
 
 impl<'a> Found<'a> {
     fn of(games: &'a [u32]) -> Found<'a> {
-        Found { games, known: 0, before: &|| () }
+        Found { games, scans: false, before: &|| () }
     }
 }
 
@@ -152,8 +152,8 @@ impl Position for Found<'_> {
         self.games.iter().map(|&n| u64::from(n)).sum()
     }
 
-    fn at_least(&self) -> Result<u64, SearchError> {
-        Ok(self.known)
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(self.scans)
     }
 
     fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
@@ -198,43 +198,47 @@ fn in_position(db: &Base, idx: &Indexes, q: &str, position: &Found<'_>) -> (Vec<
     (numbers.to_vec(), found.2)
 }
 
-/// The few games of a position are tested against the search beside it with no
-/// pass over the database. One known to have many needs one, and the next
-/// positions none (#422).
+/// The passes that a search beside a position takes over the records, and what
+/// it selects (#422): none for few games, tested one by one; one for each
+/// position of many, unless the search selects few games of the database by a
+/// single value in each term, whose set is kept from the first position that
+/// a scan would find; and none once a set is kept, by the explorer too.
 #[test]
-fn a_position_needs_one_pass_for_its_search_at_most() {
-    let f = fixture("search-position-passes", &[]);
-    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
-    let idx = Indexes::default();
-    let list = |games: &[u32], known| in_position(&db, &idx, "tc:blitz", &Found { known, ..Found::of(games) });
-    assert_eq!(list(&[], 0), (vec![], 0));
-    assert_eq!(list(&[3, 7], 2), (vec![7], 2));
-    assert_eq!(idx.scanned(), 0, "few games, no pass");
-    assert_eq!(list(&[4, 7, 10], 5000), (vec![7, 10], 3));
-    let once = idx.scanned();
-    assert!(once > 0);
-    assert_eq!(list(&[4, 7], 5000), (vec![7], 2));
-    assert_eq!(list(&[3, 10], 0), (vec![10], 2));
-    assert_eq!(idx.scanned(), once, "the search's set was kept");
-}
-
-/// A position found to have many games, more than was known, has its search
-/// evaluated by one pass too, not game by game (#422).
-#[test]
-fn a_position_found_to_have_many_games_needs_one_pass() {
+fn a_position_passes_over_the_records_only_where_it_must() {
     let mut b = Builder::new();
     let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
     for n in 1..=3000i16 {
         put(b.game(e4), 0x8a, &(n % 100).to_le_bytes());
     }
     b.lid(lid(&["x".to_string()], &[], &[]));
-    let f = b.write("search-position-many");
+    let f = b.write("search-position-passes");
     let db = Base::open(f.dir().join("db.2cbh")).unwrap();
     let idx = Indexes::default();
-    let many: Vec<u32> = (1..=2000).collect();
-    let want: Vec<u32> = (0..20).map(|n| n * 100 + 7).collect();
-    assert_eq!(in_position(&db, &idx, "moves:7", &Found::of(&many)), (want, 2000));
-    assert_eq!(idx.scanned(), 3000);
+    // The passes that `q` takes among `count` records from `first` on, whose
+    // answer it checks.
+    let passes = |q: &str, matches: fn(u32) -> bool, (first, count): (u32, usize), scans: bool| {
+        let before = idx.scanned();
+        let games: Vec<u32> = (first..).take(count).collect();
+        let (found, all) = in_position(&db, &idx, q, &Found { scans, ..Found::of(&games) });
+        let want: Vec<u32> = games.iter().copied().filter(|&n| matches(n % 100)).collect();
+        assert!(found == want && all == games.len() as u64, "{q}: {} of {all}, not {}", found.len(), want.len());
+        (idx.scanned() - before) as f64 / 3000.0
+    };
+    let few = |moves| moves == 7;
+    assert_eq!(passes("moves:7", few, (1, 0), false), 0.0, "no games");
+    assert_eq!(passes("moves:7", few, (1, 1024), false), 0.0, "few games");
+    assert_eq!(passes("moves:7", few, (1, 1025), false), 1.0, "many games");
+    assert_eq!(passes("moves:7", few, (2, 1024), true), 1.0, "a scan to save");
+    assert_eq!(passes("moves:7", few, (3, 2898), true), 0.0, "the set kept");
+    assert_eq!(passes("moves:7", few, (4, 2897), false), 0.0, "the set kept");
+    let half = |moves| moves >= 50;
+    assert_eq!(passes("moves:50..", half, (1, 1024), true), 0.0, "few games of a broad search");
+    assert_eq!(passes("moves:50..", half, (1, 1025), true), 1.0, "many games of a broad search");
+    assert_eq!(passes("moves:50..", half, (2, 1025), true), 1.0, "whose set is not kept");
+    unbusy(|| search::matching(&db, &idx, "moves:50..")).unwrap();
+    assert_eq!(passes("moves:50..", half, (3, 1025), true), 0.0, "until the explorer keeps it");
+    let two = |moves| moves == 8 || moves == 9;
+    assert_eq!(passes("moves:8,9", two, (1, 1024), true), 0.0, "two values in a term");
 }
 
 /// [`unbusy`] asks a call again while it answers `WorkersBusy`, returns the
@@ -326,6 +330,7 @@ fn texts_and_analyses_by_their_own_layout() {
     // An analysis has a date and moves, a guiding text neither (#349).
     assert_eq!(q("date:1914"), [5, 6, 11]);
     assert_eq!(q("date:1914 openings"), [11]);
+    assert_eq!(q("date:1914,3000,>=3001"), [5, 6, 11], "any date of a term");
     assert_eq!(q("-date:1914"), [1, 2, 3, 4, 7, 9, 10], "negated, the text is still left out");
     assert_eq!(q("moves:>=40"), [3, 4, 10, 11]);
     assert_eq!(q("-moves:>=40"), [1, 2, 5, 6, 7, 9]);

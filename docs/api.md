@@ -242,8 +242,8 @@ read-only, and its pages are the operating system's file cache, which drops
 them when memory is short and reads them again when they are needed. The games
 of a position that a list is narrowed to (`fen`) are in the budget: one bit
 per record while they are found, and 4 bytes a game in the list kept for
-paging. So are the records that a `q` beside a position selects: one bit per
-record, for the latest four searches.
+paging. So are the sets kept of the records that a `q` beside a position
+selects: one bit per record, for the latest four searches.
 
 Passes over a database run on workers shared by all requests: the machine's
 cores, at most 16, or `OSCHESS_BRIDGE_THREADS`. A search takes the workers that
@@ -680,17 +680,22 @@ more for 12 million generated games on 16 threads. The result is kept with the
 latest searches, so the next windows of the same position, sort and `q` are
 read from it, in about 2 ms.
 
-With `q`, the records it selects are kept as a set, which the explorer shares,
-so a list of the next position under the same `q` needs no pass over the
-database's headers (#422). Without a kept set, a position of at most 1,024
-games needs none either: each of its games is tested on its own. When `q`
-selects at most one record in 32, one player's games for example, and more than
-twelve games reach the position within its first 20 plies, those plies are not
-replayed for every game that can reach it: only the selected games are, from
-their start until they reach it. The games that may first reach it beyond ply
-20 are still replayed, for `position.games`. On 4,000,000 generated games, once
-the set of a player's games was kept, a first window of them in a position took
-0.3-2.4 ms, and 3.4-13 ms before.
+With `q`, a list uses the set of the records it selects where one is kept, and
+then needs no pass over the database's headers (#422). The explorer keeps one
+for each of the latest searches. A list makes one only for a `q` with a single
+value in each term that selects few games, one player's for example, by a
+sample of the database, and only in a position that more than twelve games
+reach within its first 20 plies. While the set holds at most one record in 32,
+those plies are not replayed for every game that can reach such a position:
+only the selected games are, from their start until they reach it. The games
+that may first reach it beyond ply 20 are still replayed, for `position.games`.
+
+Without a set, the position's games are found as they are without `q`. Up to
+1,024 of them are then tested against `q` one by one, and more by a pass over
+the headers.
+
+On 4,000,000 generated games, a first window of a player's games in a position
+took 0.3-2.4 ms with the set kept, and 3.4-13 ms before.
 
 #### Games of a fragment
 

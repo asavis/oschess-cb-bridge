@@ -173,12 +173,8 @@ enum Test {
     },
     Result(String),
     Eco(Vec<TextCmp>),
-    /// All the comparisons, on a date whose first `known` characters have no `?`.
-    Date {
-        cmps: Vec<TextCmp>,
-        known: usize,
-    },
-    DateContains(String),
+    /// Any of a term's values, on the date's text, which is written once.
+    Date(Vec<DateTest>),
     Round(String),
     Moves(IntCmp),
     Elo(IntCmp),
@@ -194,6 +190,31 @@ enum Test {
         marked: BitSet,
     },
     Never,
+}
+
+/// What one value of a `date:` term asks of a date's text.
+enum DateTest {
+    StartsWith(Vec<u8>),
+    /// All the comparisons, on a date whose first `known` characters have no `?`.
+    Compared {
+        cmps: Vec<TextCmp>,
+        known: usize,
+    },
+    Contains(String),
+    Never,
+}
+
+impl DateTest {
+    fn holds(&self, date: &[u8; 10]) -> bool {
+        match self {
+            DateTest::StartsWith(prefix) => date.starts_with(prefix),
+            DateTest::Compared { cmps, known } => {
+                !date[..(*known).min(10)].contains(&b'?') && cmps.iter().all(|c| c.holds(date))
+            }
+            DateTest::Contains(needle) => std::str::from_utf8(date).is_ok_and(|d| d.contains(needle.as_str())),
+            DateTest::Never => false,
+        }
+    }
 }
 
 struct CompiledTerm {
@@ -258,8 +279,11 @@ impl<'a> Matcher<'a> {
         };
         let mut terms = Vec::with_capacity(query.terms.len());
         for term in &query.terms {
+            // One test takes all the dates of a term, any other one value.
+            let a_test = if term.field == Field::Date { term.values.len().max(1) } else { 1 };
             let mut tests = Vec::with_capacity(term.values.len());
-            for v in &term.values {
+            for values in term.values.chunks(a_test) {
+                let v = &values[0];
                 let needle = v.text.to_lowercase();
                 tests.push(match term.field {
                     Field::Text => Test::Text {
@@ -282,7 +306,7 @@ impl<'a> Matcher<'a> {
                     Field::Result => Test::Result(v.text.clone()),
                     Field::Round => Test::Round(needle),
                     Field::Eco => Test::Eco(text_cmps(v.text.as_bytes(), v)),
-                    Field::Date => date_test(v),
+                    Field::Date => Test::Date(values.iter().map(date_test).collect()),
                     Field::Moves => Test::Moves(int_cmp(v)),
                     Field::Elo => Test::Elo(int_cmp(v)),
                     Field::WhiteElo => Test::WhiteElo(int_cmp(v)),
@@ -339,19 +363,19 @@ fn marked(tables: &Tables<'_>, class: TimeControl, allow: &mut Allowance<'_>) ->
     Ok(set)
 }
 
-fn date_test(v: &Value) -> Test {
+fn date_test(v: &Value) -> DateTest {
     let low = normalize_date(&v.text);
     if v.cmp == Cmp::Equal {
         return match low {
-            Some(prefix) => Test::Date { cmps: vec![TextCmp::Prefix(prefix.into_bytes())], known: 0 },
-            None => Test::DateContains(v.text.to_lowercase()),
+            Some(prefix) => DateTest::StartsWith(prefix.into_bytes()),
+            None => DateTest::Contains(v.text.to_lowercase()),
         };
     }
     let high = if v.cmp == Cmp::Range { v.upper.as_deref().and_then(normalize_date) } else { low.clone() };
-    let (Some(low), Some(high)) = (low, high) else { return Test::Never };
+    let (Some(low), Some(high)) = (low, high) else { return DateTest::Never };
     let known = if v.cmp == Cmp::Range { low.len().max(high.len()) } else { low.len() };
     let bounds = Value { text: low.clone(), cmp: v.cmp.clone(), upper: Some(high) };
-    Test::Date { cmps: text_cmps(low.as_bytes(), &bounds), known }
+    DateTest::Compared { cmps: text_cmps(low.as_bytes(), &bounds), known }
 }
 
 impl Test {
@@ -365,7 +389,7 @@ impl Test {
             Test::Event { titles, .. } => titles.contains_id(other.title),
             Test::Players(set, Role::Annotator) => set.contains_id(other.author),
             // An analysis's date and moves read as a game's (#349).
-            Test::Date { .. } | Test::DateContains(_) | Test::Moves(_) if other.analysis => self.holds(r),
+            Test::Date(_) | Test::Moves(_) if other.analysis => self.holds(r),
             _ => false,
         }
     }
@@ -390,12 +414,9 @@ impl Test {
             Test::Result(result) => r.result().pgn() == result,
             // The fields as the list shows them (#68).
             Test::Eco(cmps) => r.eco().code_text().is_some_and(|e| cmps.iter().all(|c| c.holds(&e))),
-            Test::Date { cmps, known } => {
-                let d = r.played_date().text();
-                !d[..(*known).min(10)].contains(&b'?') && cmps.iter().all(|c| c.holds(&d))
-            }
-            Test::DateContains(needle) => {
-                std::str::from_utf8(&r.played_date().text()).is_ok_and(|d| d.contains(needle.as_str()))
+            Test::Date(tests) => {
+                let date = r.played_date().text();
+                tests.iter().any(|test| test.holds(&date))
             }
             Test::Round(needle) => {
                 let (round, sub) = r.round();
