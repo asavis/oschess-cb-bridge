@@ -1,76 +1,19 @@
 //! The log lines of failures that used to vanish (#332): panics, which the
 //! tray app's missing standard error swallowed, and errors in the windows'
-//! scripts, which reached no log at all. The log names no file of the user's
-//! (#117), so text that may carry a path has it replaced by `<path>`.
+//! scripts, which reached no log at all. The log holds no path (#117), so text
+//! of several lines has its paths replaced ([`without_paths`]) before the lines
+//! are joined.
 
+use bridge::log::without_paths;
 use bridge::sync::lock;
 use std::collections::HashMap;
 use std::sync::Mutex;
-
-/// What stands in for a path in the log.
-const PATH: &str = "<path>";
 
 /// The longest message of a page's script the log keeps, in characters.
 const MESSAGE_CHARS: usize = 300;
 
 /// How many script errors of one window a run logs.
 pub const PAGE_ERRORS: u32 = 20;
-
-/// `text` with every path in it replaced by `<path>`: from a drive (`C:\`,
-/// `C:/`), a UNC, namespace or escaped start (`\\`, `\\?\`, `\??\`), or a `/`
-/// that opens a word, to the first character a Windows file name cannot hold
-/// (a double quote, `<`, `>`, `|`, `*`, a `?` outside a namespace prefix, a
-/// colon that is no drive's) or the end of the line. A name may hold spaces,
-/// brackets, apostrophes and backticks, so they do not end it: a path in
-/// single quotes takes the rest of its line with it, as a message loses more
-/// than it must rather than keep part of a name.
-pub fn without_paths(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if path_starts(&chars, i) {
-            out.push_str(PATH);
-            let start = i;
-            while i < chars.len() && !path_ends(&chars, start, i) {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-fn path_starts(chars: &[char], i: usize) -> bool {
-    let at = |n: usize| chars.get(i + n).copied();
-    let word_start = i == 0 || !chars[i - 1].is_alphanumeric();
-    let drive = chars[i].is_ascii_alphabetic() && at(1) == Some(':') && matches!(at(2), Some('\\' | '/'));
-    let unc = chars[i] == '\\' && at(1) == Some('\\');
-    // `\??\C:\…`, the NT form of a path.
-    let nt = chars[i] == '\\' && at(1) == Some('?') && at(2) == Some('?') && at(3) == Some('\\');
-    let rooted = chars[i] == '/' && at(1).is_some_and(|c| c.is_alphanumeric() || c == '.') && word_start;
-    (drive && word_start) || unc || nt || rooted
-}
-
-/// Whether the character at `at` ends the path that starts at `start`.
-fn path_ends(chars: &[char], start: usize, at: usize) -> bool {
-    let near = |n: isize| at.checked_add_signed(n).and_then(|i| chars.get(i)).copied();
-    match chars[at] {
-        '"' | '<' | '>' | '|' | '*' | '\n' | '\r' => true,
-        // `\\?\`, `\??\`: a namespace prefix, not the end of a name.
-        '?' => !(matches!(near(-1), Some('\\' | '?')) && matches!(near(1), Some('\\' | '?'))),
-        // A drive's colon: its letter opens the path or follows a separator,
-        // as in `\\?\C:\`.
-        ':' => {
-            let letter = near(-1).is_some_and(|c| c.is_ascii_alphabetic());
-            let opens = at == start + 1 || matches!(near(-2), Some('\\' | '/'));
-            !(letter && opens)
-        }
-        _ => false,
-    }
-}
 
 /// `text` with what it quotes replaced by `<text>` (#333): a panic's message
 /// quotes the value it failed on, `` `Петренко` `` or the `Debug` of an
@@ -235,48 +178,6 @@ mod tests {
         assert!(text.contains("tauri_runtime_wry: creation failed 0x80004005 in <path>"), "{text}");
         assert!(!text.contains("Fixture") && !text.contains("runtime warning marker"), "{text}");
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn paths_leave_the_text() {
-        let cases = [
-            (r"cannot open C:\Users\Олена Петренко\Documents\ChessBase\Mega 2024.cbh", "cannot open <path>"),
-            (r#"Os { message: "C:\\Users\\Olena\\bridge.toml" } at once"#, r#"Os { message: "<path>" } at once"#),
-            (r"read \\server\share\db.pgn: denied", "read <path>: denied"),
-            (
-                r"cannot open C:\x\Mega 2024.cbh: Access is denied. (os error 5)",
-                "cannot open <path>: Access is denied. (os error 5)",
-            ),
-            // A name may hold an apostrophe or a backtick (#334).
-            (r"cannot open C:\Users\O'Neil\Documents\ChessBase\Private.cbh: denied", "cannot open <path>: denied"),
-            (r#"Os { path: "C:\\Users\\O'Neil\\db`s.cbh" }"#, r#"Os { path: "<path>" }"#),
-            (r"read C:\x\it`s.pgn", "read <path>"),
-            ("in '/home/o'neil/x.toml' now", "in '<path>"),
-            // Namespace prefixes hold a `?` and a drive after them (#334).
-            (r"cannot open \\?\UNC\SyntheticServer\PrivateShare\Private.cbh: denied", "cannot open <path>: denied"),
-            (r"cannot open \\?\C:\Users\Olena\Private.cbh: denied", "cannot open <path>: denied"),
-            (r"cannot open \\.\C:\Users\Olena\Private.cbh", "cannot open <path>"),
-            (r"cannot open \??\C:\Users\Olena\Private.cbh: denied", "cannot open <path>: denied"),
-            (r#"Os { path: "\\\\?\\UNC\\Server\\Share\\x.cbh" }"#, r#"Os { path: "<path>" }"#),
-            ("is it C:\\x? no", "is it <path>? no"),
-            ("no file /home/olena/.config/oschess-bridge/bridge.toml", "no file <path>"),
-            (r"c:/Program Files (x86)/ChessBase/Mega.cbh", "<path>"),
-            ("line one C:\\a\nline two", "line one <path>\nline two"),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(without_paths(text), expected, "{text}");
-        }
-    }
-
-    #[test]
-    fn text_without_paths_stays() {
-        for text in [
-            "index out of bounds: the len is 3 but the index is 7",
-            "called `Result::unwrap()` on an `Err` value: 3/4 done, ratio 1:2",
-            "TypeError: Cannot read properties of null (reading 'append')",
-        ] {
-            assert_eq!(without_paths(text), text);
-        }
     }
 
     #[test]

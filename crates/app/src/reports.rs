@@ -6,11 +6,12 @@
 //! What a report holds is a fixed list ([`event`]): the kind of failure and
 //! where it happened, the bridge's version and channel, the versions of
 //! Windows and WebView2, the app's language, how long it had run, and the end
-//! of `bridge.log`, which names no file, database, game or query of the
-//! user's (#117). Every text passes through [`clean`] before it leaves:
-//! paths become `<path>`, and the words of [`Context::private`], such as the
-//! pairing code and the databases' names, `<private>`. A report has no user,
-//! no machine name and no address.
+//! of `bridge.log`, which names no path, database, game or query of the
+//! user's (#117), and of the user's files the program of the chess engine
+//! alone, without its folder. Every text passes through [`clean`] before it
+//! leaves: paths become `<path>`, and the words of [`Context::private`], such
+//! as the pairing code and the databases' names, `<private>`. A report has no
+//! user, no machine name and no address.
 //!
 //! A report waits in the [`Outbox`], a folder in the data folder, until
 //! [`deliver`] has it answered: on `2xx` it is deleted, on `429`, `5xx` or no
@@ -22,8 +23,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-
-use crate::diagnostics;
 
 /// Where reports go: the `bridge` project of oschess's GlitchTip
 /// (asavis/oschess#16588). Its key only lets a client submit events, as the
@@ -184,7 +183,7 @@ pub struct Event {
 
 /// `text` without paths and without the words of `private`, shortened.
 pub fn clean(text: &str, private: &[String]) -> String {
-    let mut text = diagnostics::without_paths(text);
+    let mut text = bridge::log::without_paths(text);
     // The longest first: a name that holds another goes whole.
     let mut words: Vec<&String> = private.iter().filter(|w| w.chars().count() >= 3).collect();
     words.sort_by_key(|w| std::cmp::Reverse(w.len()));

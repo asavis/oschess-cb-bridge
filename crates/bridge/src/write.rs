@@ -582,15 +582,16 @@ fn temp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Removes the temporary file a replace or a removal left beside the PGN file
-/// `path`, or the file it links to, when the bridge stopped before it was
-/// renamed. Only a file is removed: a link of that name is not the bridge's.
-pub fn remove_leftover(path: &Path) {
+/// Removes the temporary file a replace or a removal left beside `path`, the
+/// PGN file of the database `id`, or beside the file it links to, when the
+/// bridge stopped before it was renamed. Only a file is removed: a link of that
+/// name is not the bridge's.
+pub fn remove_leftover(id: &str, path: &Path) {
     let temp = temp_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     if std::fs::symlink_metadata(&temp).is_ok_and(|m| m.is_file()) {
         match std::fs::remove_file(&temp) {
-            Ok(()) => crate::log!("removed {} left by a write that did not end", temp.display()),
-            Err(e) => crate::log!("{} left by a write that did not end cannot be removed: {e}", temp.display()),
+            Ok(()) => crate::log!("removed what a write that did not end left beside database {id}"),
+            Err(e) => crate::log!("what a write that did not end left beside database {id} cannot be removed: {e}"),
         }
     }
 }

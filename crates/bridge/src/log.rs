@@ -7,7 +7,9 @@
 //! name, title or path, and carries no game or query, as `cbtool profile`
 //! does (#83), so that a user can attach the file to an issue as it is. A file
 //! of the bridge's own is named by its fixed name, a database's file by its
-//! extension ([`error`]).
+//! extension ([`error`]), and a chess engine by its name or its program's file
+//! name. Whatever a line is given, no path is written: [`write`] replaces each
+//! by `<path>` ([`without_paths`], #432).
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -23,6 +25,9 @@ pub const FILE_NAME: &str = "bridge.log";
 
 /// Where [`open`] moves a log over [`CAP`], replacing the one moved before.
 pub const OLD_FILE_NAME: &str = "bridge.log.1";
+
+/// What stands in for a path in the log.
+const PATH: &str = "<path>";
 
 /// The size over which [`open`] starts a new log: 1 MiB.
 pub const CAP: u64 = 1 << 20;
@@ -120,7 +125,7 @@ pub fn on_fault(sink: impl Fn(&str, u32, &str) + Send + Sync + 'static) {
 /// Writes the line of a failure raised at `file`:`line` and hands it to the
 /// sink, or keeps it for the sink to come. Called by [`fault!`].
 pub fn fault(file: &'static str, line: u32, message: fmt::Arguments<'_>) {
-    let text = message.to_string();
+    let text = without_paths(&message.to_string());
     write(format_args!("{text}"));
     FAULTS.raise(file, line, text);
 }
@@ -153,10 +158,10 @@ fn open_file(dir: &Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// Writes `message` as a line, after the time: to the log file once open, and
-/// to standard error. Called by [`log!`].
+/// Writes `message`, without the paths in it, as a line, after the time: to the
+/// log file once open, and to standard error. Called by [`log!`].
 pub fn write(message: fmt::Arguments<'_>) {
-    let line = format!("{} {message}\n", timestamp(now()));
+    let line = format!("{} {}\n", timestamp(now()), without_paths(&message.to_string()));
     put(&FILE, &line, &mut std::io::stderr());
 }
 
@@ -177,6 +182,62 @@ fn put(file: &Mutex<Option<File>>, line: &str, stderr: &mut dyn Write) {
 fn append(file: &Mutex<Option<File>>, line: &str) {
     if let Some(file) = lock(file).as_mut() {
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// `text` with every path in it replaced by `<path>`: from a drive (`C:\`,
+/// `C:/`), a UNC, namespace or escaped start (`\\`, `\\?\`, `\??\`), or a `/`
+/// that opens a word, to the first character a Windows file name cannot hold
+/// (a double quote, `<`, `>`, `|`, `*`, a `?` outside a namespace prefix, a
+/// colon that is no drive's) or the end of the line. A name may hold spaces,
+/// brackets, apostrophes and backticks, so they do not end it: a path in
+/// single quotes takes the rest of its line with it, as a message loses more
+/// than it must rather than keep part of a name.
+pub fn without_paths(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if path_starts(&chars, i) {
+            out.push_str(PATH);
+            let start = i;
+            while i < chars.len() && !path_ends(&chars, start, i) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn path_starts(chars: &[char], i: usize) -> bool {
+    let at = |n: usize| chars.get(i + n).copied();
+    let word_start = i == 0 || !chars[i - 1].is_alphanumeric();
+    let drive = chars[i].is_ascii_alphabetic() && at(1) == Some(':') && matches!(at(2), Some('\\' | '/'));
+    let unc = chars[i] == '\\' && at(1) == Some('\\');
+    // `\??\C:\…`, the NT form of a path.
+    let nt = chars[i] == '\\' && at(1) == Some('?') && at(2) == Some('?') && at(3) == Some('\\');
+    let rooted = chars[i] == '/' && at(1).is_some_and(|c| c.is_alphanumeric() || c == '.') && word_start;
+    (drive && word_start) || unc || nt || rooted
+}
+
+/// Whether the character at `at` ends the path that starts at `start`.
+fn path_ends(chars: &[char], start: usize, at: usize) -> bool {
+    let near = |n: isize| at.checked_add_signed(n).and_then(|i| chars.get(i)).copied();
+    match chars[at] {
+        '"' | '<' | '>' | '|' | '*' | '\n' | '\r' => true,
+        // `\\?\`, `\??\`: a namespace prefix, not the end of a name.
+        '?' => !(matches!(near(-1), Some('\\' | '?')) && matches!(near(1), Some('\\' | '?'))),
+        // A drive's colon: its letter opens the path or follows a separator,
+        // as in `\\?\C:\`.
+        ':' => {
+            let letter = near(-1).is_some_and(|c| c.is_ascii_alphabetic());
+            let opens = at == start + 1 || matches!(near(-2), Some('\\' | '/'));
+            !(letter && opens)
+        }
+        _ => false,
     }
 }
 
@@ -447,6 +508,68 @@ mod tests {
         let (file, at, text) = &raised[0];
         assert!(file.replace('\\', "/").ends_with("src/log.rs"), "{file}");
         assert_eq!((*at, text.as_str()), (line, format!("{token}: a failure 7").as_str()));
+    }
+
+    /// A line given a path is written without it (#432), and so is a failure,
+    /// in the log and for the sink.
+    #[test]
+    fn no_line_holds_a_path() {
+        let held = testing::hold();
+        let dir = folder("paths");
+        open(&dir);
+        let (before, token) = (testing::faults().len(), format!("paths-{}", std::process::id()));
+        crate::log!("{token} plain {}: denied", r"C:\Users\Jane Doe\Private Games.pgn");
+        crate::fault!("{token} fault {}: denied", "/home/jane/Private Games.pgn");
+        let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        let lines: Vec<&str> = text.lines().filter_map(|l| Some(l.split_once(&token)?.1)).collect();
+        assert_eq!(lines, [" plain <path>: denied", " fault <path>: denied"]);
+        let raised: Vec<_> = testing::faults().into_iter().skip(before).filter(|f| f.2.starts_with(&token)).collect();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].2, format!("{token} fault <path>: denied"));
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_leave_the_text() {
+        let cases = [
+            (r"cannot open C:\Users\Олена Петренко\Documents\ChessBase\Mega 2024.cbh", "cannot open <path>"),
+            (r#"Os { message: "C:\\Users\\Olena\\bridge.toml" } at once"#, r#"Os { message: "<path>" } at once"#),
+            (r"read \\server\share\db.pgn: denied", "read <path>: denied"),
+            (
+                r"cannot open C:\x\Mega 2024.cbh: Access is denied. (os error 5)",
+                "cannot open <path>: Access is denied. (os error 5)",
+            ),
+            // A name may hold an apostrophe or a backtick (#334).
+            (r"cannot open C:\Users\O'Neil\Documents\ChessBase\Private.cbh: denied", "cannot open <path>: denied"),
+            (r#"Os { path: "C:\\Users\\O'Neil\\db`s.cbh" }"#, r#"Os { path: "<path>" }"#),
+            (r"read C:\x\it`s.pgn", "read <path>"),
+            ("in '/home/o'neil/x.toml' now", "in '<path>"),
+            // Namespace prefixes hold a `?` and a drive after them (#334).
+            (r"cannot open \\?\UNC\SyntheticServer\PrivateShare\Private.cbh: denied", "cannot open <path>: denied"),
+            (r"cannot open \\?\C:\Users\Olena\Private.cbh: denied", "cannot open <path>: denied"),
+            (r"cannot open \\.\C:\Users\Olena\Private.cbh", "cannot open <path>"),
+            (r"cannot open \??\C:\Users\Olena\Private.cbh: denied", "cannot open <path>: denied"),
+            (r#"Os { path: "\\\\?\\UNC\\Server\\Share\\x.cbh" }"#, r#"Os { path: "<path>" }"#),
+            ("is it C:\\x? no", "is it <path>? no"),
+            ("no file /home/olena/.config/oschess-bridge/bridge.toml", "no file <path>"),
+            (r"c:/Program Files (x86)/ChessBase/Mega.cbh", "<path>"),
+            ("line one C:\\a\nline two", "line one <path>\nline two"),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(without_paths(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn text_without_paths_stays() {
+        for text in [
+            "index out of bounds: the len is 3 but the index is 7",
+            "called `Result::unwrap()` on an `Err` value: 3/4 done, ratio 1:2",
+            "TypeError: Cannot read properties of null (reading 'append')",
+        ] {
+            assert_eq!(without_paths(text), text);
+        }
     }
 
     #[test]
