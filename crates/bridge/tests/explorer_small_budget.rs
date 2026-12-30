@@ -19,7 +19,7 @@ use bridge::search::memory::{Cancel, Hold, budget, evict_all, held};
 use bridge::search::query::Sort;
 use bridge::search::workers::{self, WAIT, threads};
 use bridge::search::{self, Indexes, Members, Position, SearchError, Selection};
-use cbformat::fixture::{Builder, TempDb, quiet, words};
+use cbformat::fixture::{Builder, TempDb, lid_with, quiet, strings, words};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::v2::Database;
 use cbformat::view::Base;
@@ -242,12 +242,13 @@ fn a_kept_index_without_memory_is_busy_not_built() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A set kept of a search takes no room that a list in a position needs
-/// (#422): in as little memory as each list is answered in without one, the
-/// date order kept, it is answered the same with one, and the order stays. The
-/// games hold the position's structure beyond the tree's plies, so that a list
-/// reads their block of the deep section, for a position that a scan finds,
-/// for one that a single game reaches and for one that none does.
+/// What is kept of a search, its set and the names it read, takes no room that
+/// a list in a position needs (#422): in as little memory as each list is
+/// answered in without them, the date order kept, it is answered the same with
+/// them, and the order stays. The games hold the position's structure beyond
+/// the tree's plies, so that a list reads their block of the deep section, for
+/// a position that a scan finds, for one that a single game reaches and for
+/// one that none does.
 #[test]
 fn a_kept_set_takes_no_room_from_a_position() {
     if !in_child("a_kept_set_takes_no_room_from_a_position") {
@@ -268,6 +269,7 @@ fn a_kept_set_takes_no_room_from_a_position() {
         let game = b.game(if n == 500 { rare } else { hops });
         game[0x60..0x62].copy_from_slice(&(if n == 500 { 2501i16 } else { 2000 }).to_le_bytes());
     }
+    b.lid(lid_with(32, 100, &[(0, 1, strings(&["Solo", "Ann"]))]));
     let f = b.write("small-budget-kept-set");
     let db = Base::open(f.dir().join("db.2cbh")).unwrap();
     let dir = std::env::temp_dir().join(format!("bridge-small-budget-kept-set-{}", std::process::id()));
@@ -275,15 +277,15 @@ fn a_kept_set_takes_no_room_from_a_position() {
     let idx = Indexes::shared();
     let date = Sort::parse("date");
     // What a list answers with `free` bytes beside the date order, some of
-    // them held by the set of `Q` when `kept`: its games, how many the
-    // position has, and whether the order stayed, which a pass over every
-    // record would build again.
-    let list = |fen: &str, q: Option<&str>, kept: bool, free: usize| {
+    // them held by what the search `kept` keeps: its games, and how many the
+    // position has. `None` also when the order did not stay, which a pass over
+    // every record would build again.
+    let list = |fen: &str, q: Option<&str>, kept: Option<&str>, free: usize| {
         evict_all();
         drop(search::select(&db, &idx, None, None, date).unwrap());
         let taken = budget() - held() - free;
-        if kept {
-            assert_eq!(search::matching(&db, &idx, Q).unwrap().unwrap().count(), 1);
+        if let Some(kept) = kept {
+            assert_eq!(search::matching(&db, &idx, kept).unwrap().unwrap().count(), u64::from(kept == Q));
         }
         let _taken = Hold::reserve_quietly(taken).unwrap();
         let (board, before) = (Board::from_fen(fen).unwrap(), idx.scanned());
@@ -302,17 +304,17 @@ fn a_kept_set_takes_no_room_from_a_position() {
             let (mut least, mut enough) = (0, 4 << 20);
             while enough - least > 1 {
                 let free = usize::midpoint(least, enough);
-                match list(fen, q, false, free) {
+                match list(fen, q, None, free) {
                     Some(_) => enough = free,
                     None => least = free,
                 }
             }
-            let without = list(fen, q, false, enough).unwrap();
+            let without = list(fen, q, None, enough).unwrap();
             assert_eq!((without.0.len(), without.1), (found, all), "{fen} {q:?}");
             assert!(enough > GAMES as usize / 8, "{fen} {q:?}: {enough} bytes");
-            for more in [0, 1, 64, 128, 192] {
-                let kept = list(fen, q, true, enough + more);
-                assert_eq!(kept.as_ref(), Some(&without), "{fen} {q:?} in {enough} bytes and {more}");
+            for (kept, more) in [Q, "white:Solo"].into_iter().flat_map(|q| [0, 1, 64, 128, 192].map(|more| (q, more))) {
+                let found = list(fen, q, Some(kept), enough + more);
+                assert_eq!(found.as_ref(), Some(&without), "{fen} {q:?} after {kept}, in {enough} bytes and {more}");
             }
         }
     }
