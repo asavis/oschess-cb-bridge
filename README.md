@@ -1,12 +1,23 @@
 # oschess-cb-bridge
 
-Read ChessBase databases with open-source code, on the computer that holds
-them. The bridge is a small Windows app that opens the databases and chess
-engines of your computer in the library and on the analysis board of
-[oschess](https://oschess.org).
+An open-source reader for ChessBase databases, and the Windows app that opens
+them in [oschess](https://oschess.org).
 
-It reads the databases of **ChessBase '27**, Mega Database 2027 included, and
-those of the versions before it:
+- **You play or coach chess:** [install the bridge](#install), a small Windows
+  app. The databases and chess engines of your computer open in the library and
+  on the analysis board of oschess, and the databases are not uploaded.
+- **You write chess software:** [use the reader](#use-the-reader-in-your-program),
+  a Rust library with no dependency from outside this repository, or
+  [`cbtool`](#command-line), its command line. The reader has decoded 12.6
+  million games of ChessBase '27, every move checked for legality, with
+  [no failure](#how-well-it-reads).
+
+![The Library of oschess with a ChessBase database open: a list of historical games with their players, results, openings, tournaments and dates](docs/img/library.webp)
+
+## What it reads
+
+The databases of **ChessBase '27**, Mega Database 2027 included, and those of
+the versions before it:
 
 | Format | Files | Written by |
 |---|---|---|
@@ -79,7 +90,50 @@ problem».
   two folders outside it, of the other copy or an earlier one, you delete by
   hand.
 
-## How well it reads
+## Use the reader in your program
+
+The library is the crate `cbformat`. It is not on crates.io, so Cargo takes it
+from this repository; it needs Rust 1.98.1 or later:
+
+```text
+cargo add cbformat --git https://github.com/asavis/oschess-cb-bridge
+```
+
+This prints every game of a database as PGN to read, with its variations and
+its comments in one language:
+
+```rust,no_run
+use cbformat::Limits;
+use cbformat::game::{Head, RecordKind};
+use cbformat::pgn::Options;
+use cbformat::view::Base;
+
+fn main() -> cbformat::Result<()> {
+    let base = Base::open("path/to/Database.2cbh")?; // or a classic .cbh
+    for id in 1..=base.record_count() {
+        let header = base.header(id)?;
+        if header.kind() == RecordKind::Game {
+            let game = base.pgn(id, &Options::default(), Limits::default())?;
+            println!("{}", game.pgn);
+        }
+    }
+    Ok(())
+}
+```
+
+That form leaves out the comments in other languages and what PGN has no usual
+form for, such as the time spent on a move. To keep every annotation, pass
+`Options { full: true, ..Options::default() }`, which writes the rest as
+`[%…]` commands ([docs/api.md](docs/api.md#the-full-form) lists them).
+
+`Base` also gives a game's players and tournament, its move tree and its
+annotations as data, and reads many games at once with `batch`. The interface
+may change from one release to the next, so pin a release with `--tag`.
+
+The library is licensed under the AGPL-3.0, which covers a program that links
+it too: see [Legal](#legal).
+
+### How well it reads
 
 Every move of every game was checked for legality, and for the piece it
 captures, over whole databases:
@@ -95,12 +149,12 @@ format. This reader is written from the reverse-engineered description in the
 [docs/format-notes.md](docs/format-notes.md) records what real databases add to
 it.
 
-## Command line
+### Command line
 
 `cbtool` reads databases without the app, on Linux too. `cargo build --release`
 puts it in `target/release`, on Windows as `cbtool.exe`.
 
-```
+```text
 target/release/cbtool info   "path/to/Database.2cbh"                   # counts
 target/release/cbtool verify "path/to/Database.2cbh"                   # check every game
 target/release/cbtool pgn    "path/to/Database.2cbh" --out games.pgn   # export
@@ -111,7 +165,7 @@ Each takes a classic `.cbh` database too, and all but `pgn` a `.pgn` file.
 [docs/development.md](docs/development.md) has the rest: the bridge's options,
 timing it, and the tools that compare databases.
 
-## The code
+### The code
 
 | Crate | What it is |
 |---|---|
