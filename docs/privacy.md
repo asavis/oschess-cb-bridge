@@ -33,7 +33,9 @@ your internet address.
   - A report holds what failed and where, how far and how fast a window that
     failed had opened, the versions of the bridge, Windows and WebView2, the
     app's language, how long the bridge had run, and the last 100 lines of its
-    log, which name no database, game, query or file of yours.
+    log. It can name your chess engine: by its name, or by the file name of its
+    program without the folder and the extension. It names no other file of
+    yours, and no database, game or query.
   - It has no account, no user or computer name, and nothing it could tell you
     apart by. Before it leaves, the bridge also takes out anything shaped like a
     path, the names of your databases and your pairing code. The message about a

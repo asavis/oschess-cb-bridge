@@ -226,9 +226,9 @@ oschess page in a browser on the same computer, over the loopback address
 It goes online for its own updates, for Stockfish, for Microsoft's WebView2
 runtime where Windows lacks it, and to send oschess a report when something of
 its own fails. Failure reports are on until you turn off «Send failure reports»
-in the settings, and name no user, computer, database, game or file.
-[docs/privacy.md](docs/privacy.md) is the whole text: what goes where, when, and
-what turns it off.
+in the settings. They can name your chess engine, but no user, computer,
+database, game or path. [docs/privacy.md](docs/privacy.md) is the whole text:
+what goes where, when, and what turns it off.
 
 ## Legal
 
