@@ -163,8 +163,8 @@ pub struct Context {
     pub uptime: Duration,
     /// The end of `bridge.log`, oldest line first.
     pub log: Vec<String>,
-    /// Words no report may carry: the pairing code, the databases' names,
-    /// the user's and the computer's names.
+    /// Words no report may carry: the pairing code, the databases' names, the
+    /// data folder, the user's and the computer's names.
     pub private: Vec<String>,
 }
 

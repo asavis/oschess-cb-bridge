@@ -286,6 +286,7 @@ pub fn install(
         // its failure is reported (#342).
         let installed = check_and_commit(data, build, transport, &zip, &staging, progress);
         if let Err(e) = &installed {
+            let e = crate::log::naming(data, "the data folder", e);
             crate::fault!("Stockfish {} was downloaded and not installed: {e}", build.version);
         }
         installed
@@ -430,6 +431,7 @@ pub struct System;
 /// which they find the bridge's files ([`folders::outside`], #289).
 impl Transport for System {
     fn download(&self, url: &str, to: &Path, max_filesize: u64) -> Result<(), String> {
+        let to = folders::outside(to);
         let mut curl = system_tool("curl.exe")?;
         curl.args(["--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https"])
             // Bounded: no more than the pinned size, and a transfer that
@@ -437,10 +439,11 @@ impl Transport for System {
             .args(["--max-filesize", &max_filesize.to_string()])
             .args(["--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "60", "--max-time", "1800"])
             .arg("--output")
-            .arg(folders::outside(to))
+            .arg(&to)
             .arg(url);
         run_coded(curl, "curl.exe", "The download failed", QUIET).map(drop).map_err(|(code, why)| {
             if refused_by_curl(code) {
+                let why = crate::log::naming(&to, "its file", &why);
                 crate::fault!("the Stockfish download was refused: {why}");
             }
             why

@@ -9,16 +9,7 @@ use std::path::{Path, PathBuf};
 /// Where the bridge keeps its settings and token: `OSCHESS_BRIDGE_HOME` when
 /// set, else `%APPDATA%\oschess-bridge` on Windows and
 /// `$XDG_CONFIG_HOME/oschess-bridge` or `~/.config/oschess-bridge` elsewhere.
-/// Always absolute, from the current folder when a variable gives a relative
-/// one: the log and the reports know a path by its start
-/// ([`crate::log::without_paths`]), and a relative one has none (#432).
 pub fn data_dir() -> Option<PathBuf> {
-    // It fails for an empty path alone, or without a current folder.
-    named_data_dir().map(|dir| std::path::absolute(&dir).unwrap_or(dir))
-}
-
-/// [`data_dir`] as the variables give it.
-fn named_data_dir() -> Option<PathBuf> {
     if let Some(dir) = var("OSCHESS_BRIDGE_HOME") {
         return Some(dir);
     }

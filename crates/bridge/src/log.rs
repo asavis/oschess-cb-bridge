@@ -8,8 +8,9 @@
 //! does (#83), so that a user can attach the file to an issue as it is. A file
 //! of the bridge's own is named by its fixed name, a database's file by its
 //! extension ([`error`]), and a chess engine by its name or its program's file
-//! name. Whatever a line is given, no path is written: [`write`] replaces each
-//! by `<path>` ([`without_paths`], #432).
+//! name (#432). An error that names a file the caller knows the folder of has
+//! that folder named first ([`naming`]); any other path a line is given is
+//! known by its start and replaced by `<path>` ([`without_paths`]).
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -132,8 +133,7 @@ pub fn fault(file: &'static str, line: u32, message: fmt::Arguments<'_>) {
 
 /// Sends the lines from now on to `bridge.log` in `dir` as well, making the
 /// folder when it is missing. A log over [`CAP`] is moved aside to
-/// `bridge.log.1` first, and the lines there lose the paths an older version
-/// wrote ([`clean`]). When the file cannot be opened, lines go to standard
+/// `bridge.log.1` first. When the file cannot be opened, lines go to standard
 /// error alone.
 pub fn open(dir: &Path) {
     let mut file = lock(&FILE);
@@ -156,23 +156,7 @@ fn open_file(dir: &Path) -> std::io::Result<File> {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > CAP) {
         let _ = std::fs::rename(&path, dir.join(OLD_FILE_NAME));
     }
-    for name in [FILE_NAME, OLD_FILE_NAME] {
-        clean(&dir.join(name));
-    }
     OpenOptions::new().create(true).append(true).open(path)
-}
-
-/// Takes the paths out of the log at `path`. The versions before #432 wrote
-/// some, and a user attaches the log as it is. A log without any is left
-/// alone, and so is one that cannot be read or replaced: the bridge starts all
-/// the same.
-fn clean(path: &Path) {
-    let Ok(bytes) = std::fs::read(path) else { return };
-    let text = String::from_utf8_lossy(&bytes);
-    let cleaned = without_paths(&text);
-    if cleaned != text {
-        let _ = crate::files::write_atomic(path, cleaned.as_bytes());
-    }
 }
 
 /// Writes `message`, without the paths in it, as a line, after the time: to the
@@ -256,6 +240,16 @@ fn path_ends(chars: &[char], start: usize, at: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// `text`, such as an error shown to the user, with the path `path` replaced by
+/// `name` wherever it stands. The path is looked for as it is spelled, so it
+/// goes whole where [`without_paths`] cannot know it: a relative one has no
+/// start, as under a relative `OSCHESS_BRIDGE_HOME`, and elsewhere than on
+/// Windows a name may hold any character.
+pub fn naming(path: &Path, name: &str, text: &str) -> String {
+    // Without a separator at its end, which a path joined to it has in any case.
+    text.replace(&path.components().as_path().display().to_string(), name)
 }
 
 /// `e` as a line may carry it: an I/O error names its file by the extension
@@ -547,23 +541,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The log an older version left loses its paths when it is opened, the one
-    /// moved aside as well, and keeps its other lines (#432).
+    /// A folder the caller knows goes from the text however it is spelled.
     #[test]
-    fn an_older_log_loses_its_paths() {
-        let dir = folder("older");
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = "T1 the bridge starts\nT2 removed C:\\Users\\Jane\\Private.pgn.oschess-tmp\nT3 ready: 3/4\n";
-        let cleaned = "T1 the bridge starts\nT2 removed <path>\nT3 ready: 3/4\n";
-        for name in [FILE_NAME, OLD_FILE_NAME] {
-            std::fs::write(dir.join(name), old).unwrap();
+    fn a_known_folder_is_named() {
+        let spellings =
+            ["Jane/Profile", "Jane/Profile/", "./Jane", "../Jane Doe", "pro:Jane/Settings", "/home/jane", "J"];
+        for spelled in spellings {
+            let folder = Path::new(spelled);
+            for (path, left) in [(folder.join("engines").join("x"), true), (folder.to_path_buf(), false)] {
+                let named = naming(folder, "the data folder", &format!("{}: denied", path.display()));
+                assert!(named.starts_with("the data folder") && named.ends_with(": denied"), "{spelled}: {named}");
+                assert_eq!(named.contains("engines"), left, "{spelled}: {named}");
+                assert!(!named.contains(['J', 'j']), "{spelled}: {named}");
+                assert_eq!(without_paths(&named), named, "nothing more to take out");
+            }
         }
-        let file = Mutex::new(Some(open_file(&dir).unwrap()));
-        append(&file, "T4 a new line\n");
-        assert_eq!(std::fs::read_to_string(dir.join(FILE_NAME)).unwrap(), format!("{cleaned}T4 a new line\n"));
-        assert_eq!(std::fs::read_to_string(dir.join(OLD_FILE_NAME)).unwrap(), cleaned);
-        drop(file);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! A Stockfish that was downloaded and cannot be put in place is logged and
-//! reported without the data folder's path, also when `OSCHESS_BRIDGE_HOME`
-//! gives a relative one (#432). The variable, the current folder and the log
-//! belong to a process, so the test runs itself again as one of its own.
+//! reported without the data folder's path, however `OSCHESS_BRIDGE_HOME`
+//! spells it (#432). The variable, the current folder and the log belong to a
+//! process, so the test runs itself again as one of its own for each spelling.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -14,8 +14,6 @@ use bridge::{folders, log};
 
 /// Set in the process that installs.
 const INSTALLS: &str = "OSCHESS_TEST_INSTALLS";
-/// The data folder, as a user may give it.
-const HOME: &str = "SensitiveFolder/Profile";
 
 /// Brings the build without a network.
 struct Fake;
@@ -47,16 +45,24 @@ fn a_failed_install_names_no_folder() {
     let top = std::env::temp_dir().join(format!("bridge-install-log-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&top);
     std::fs::create_dir_all(&top).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_failed_install_names_no_folder", "--nocapture"])
-        .current_dir(&top)
-        .env(INSTALLS, "1")
-        .env("OSCHESS_BRIDGE_HOME", HOME)
-        .output()
-        .unwrap();
-    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "{said}");
-    assert!(top.join(HOME).join(log::FILE_NAME).is_file(), "it ran in its own folder: {said}");
+    let absolute = top.join("Sensitive Whole").join("Profile");
+    let mut homes = vec!["SensitiveFolder/Profile", "Sensitive Slash/Profile/", absolute.to_str().unwrap()];
+    if cfg!(unix) {
+        // No name on Windows holds a colon.
+        homes.push("sub:SensitiveFolder/Profile");
+    }
+    for home in homes {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_failed_install_names_no_folder", "--nocapture"])
+            .current_dir(&top)
+            .env(INSTALLS, "1")
+            .env("OSCHESS_BRIDGE_HOME", home)
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{home}: {said}");
+        assert!(top.join(home).join(log::FILE_NAME).is_file(), "{home}: it ran in its own folder: {said}");
+    }
     std::fs::remove_dir_all(&top).unwrap();
 }
 
@@ -85,15 +91,15 @@ fn install() {
     let _open = std::fs::File::create(engines.join("stockfish-20").join("open")).unwrap();
 
     let shown = stockfish::install(&data, &build, &Fake, &mut |_| {}).unwrap_err();
-    assert!(shown.contains("SensitiveFolder"), "the user is told which folder: {shown}");
-    // As the automatic update logs it.
-    bridge::log!("Stockfish update: {shown}");
+    assert!(shown.contains("Sensitive"), "the user is told which folder: {shown}");
 
     let raised = RAISED.lock().unwrap().clone();
     assert_eq!(raised.len(), 1, "{raised:?}");
-    assert!(raised[0].starts_with("Stockfish 20 was downloaded and not installed: <path>: "), "{raised:?}");
+    let build = Path::new("the data folder").join("engines").join("stockfish-20");
+    let line = format!("Stockfish 20 was downloaded and not installed: {}: ", build.display());
+    assert!(raised[0].starts_with(&line), "{raised:?}");
     let text = std::fs::read_to_string(data.join(log::FILE_NAME)).unwrap();
-    assert_eq!(text.matches("<path>: ").count(), 2, "{text}");
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
     let report = Report {
         kind: Kind::Error,
         message: raised[0].clone(),
@@ -101,10 +107,10 @@ fn install() {
         fingerprint: raised[0].clone(),
         opening: None,
     };
-    let context = Context { log: text.lines().map(String::from).collect(), ..Context::default() };
+    let context = Context { log: reports::log_tail(&data.join(log::FILE_NAME)), ..Context::default() };
     let event = reports::event(&report, &context, [1; 16], UNIX_EPOCH);
-    assert!(event.envelope.contains("was downloaded and not installed"), "{}", event.envelope);
+    assert_eq!(event.envelope.matches("was downloaded and not installed").count(), 3, "{}", event.envelope);
     for held in [&text, &raised[0], &event.envelope] {
-        assert!(!held.contains("SensitiveFolder") && !held.contains("Profile"), "{held}");
+        assert!(!held.contains("Sensitive") && !held.contains("Profile"), "{held}");
     }
 }
