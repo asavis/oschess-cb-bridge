@@ -31,7 +31,8 @@ Store's copy, which updates itself through the Store (#153).
 >
 > • Бази ChessBase з вашого диска відкриваються в бібліотеці oschess: пошук
 > партій, перегляд і аналіз. Бази ChessBase міст лише читає; файл PGN
-> змінюється, лише коли ви зберігаєте в нього партію в oschess.
+> змінюється, лише коли oschess або інша програма, яку ви з’єднали з мостом,
+> додає, замінює чи видаляє в ньому партію.
 > • Рушій для аналізу: міст знаходить рушії ChessBase і Fritz або однією
 > кнопкою встановлює офіційну збірку Stockfish з GitHub. Аналітична дошка
 > oschess рахує на вашому процесорі.
@@ -75,7 +76,8 @@ Store's copy, which updates itself through the Store (#153).
 >
 > • ChessBase databases on your disk open in the oschess Library: search,
 > browse and analyse games. The bridge only reads ChessBase databases; a PGN
-> file changes only when you save a game into it in oschess.
+> file changes only when oschess, or another program you paired with the bridge,
+> adds, replaces or deletes a game in it.
 > • An engine for analysis: the bridge finds the engines of ChessBase and
 > Fritz, or installs the official Stockfish build from GitHub with one button.
 > The oschess analysis board calculates on your own processor.
