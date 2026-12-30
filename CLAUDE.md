@@ -47,8 +47,11 @@
   | Claude | Codex, effort `high`: its newest Astra model for the first five rounds of a pull request, the usual reviewer model from the sixth |
   | Codex | Claude `sonnet`, effort `high` |
 
-  The Codex model is resolved when the round starts, and the prose review
-  names the model that ran it ([docs/review.md](docs/review.md)).
+  The number of a round is one more than the reviewer's verdicts already posted
+  on the pull request, whatever they say and whichever head they name. A launch
+  that ended without a verdict is not counted. The Codex model is resolved when
+  the round starts, and the prose review names the model that ran it
+  ([docs/review.md](docs/review.md)).
 
 - The implementing session is the delivery owner. It starts the review itself,
   never leaves that to the owner, and supplies only the fixed review contract in
