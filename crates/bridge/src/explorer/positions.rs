@@ -129,15 +129,15 @@ pub(super) fn few(
 /// [`damaged`] of a read that `cancel` may have stopped, which is `Busy` too.
 fn stopped(e: Bad, cancel: &Cancel) -> SearchError {
     match e {
-        Bad::Busy if cancel.is_cancelled() => SearchError::Superseded,
+        Bad::Busy | Bad::WorkersBusy if cancel.is_cancelled() => SearchError::Superseded,
         e => damaged(e),
     }
 }
 
 /// The games of `board` in the index `loaded`, found on the shared workers:
-/// `Superseded` once `cancel` is, `Busy` when the search memory or the
-/// workers have no room, and `IndexDamaged` when the index or its stream is
-/// found damaged, or what it finds does not add up.
+/// `Superseded` once `cancel` is, `Busy` when the search memory has no room,
+/// `WorkersBusy` when no worker comes free, and `IndexDamaged` when the index
+/// or its stream is found damaged, or what it finds does not add up.
 pub fn games(loaded: &Loaded, board: &Board, cancel: &Cancel) -> Result<Members, SearchError> {
     // A position the tree answers alone looks at nothing else later.
     if cancel.is_cancelled() {
@@ -171,6 +171,7 @@ pub fn games(loaded: &Loaded, board: &Board, cancel: &Cancel) -> Result<Members,
 fn damaged(e: Bad) -> SearchError {
     match e {
         Bad::Busy => SearchError::Busy,
+        Bad::WorkersBusy => SearchError::WorkersBusy,
         Bad::Io(_) | Bad::Corrupt(_) => SearchError::IndexDamaged,
     }
 }

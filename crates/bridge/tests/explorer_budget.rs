@@ -2,7 +2,7 @@
 //! binary of its own, since the search budget is shared by the whole process.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bridge::explorer;
@@ -17,6 +17,17 @@ struct Flag(AtomicBool);
 impl Evict for Flag {
     fn evict(&self) {
         self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The room that sets of searches take.
+struct Sets(Mutex<Option<Hold>>);
+
+impl Evict for Sets {
+    fn evict(&self) {}
+
+    fn evict_sets(&self) {
+        self.0.lock().unwrap().take();
     }
 }
 
@@ -52,6 +63,21 @@ fn a_build_waits_for_memory_and_never_evicts() {
     release.join().unwrap();
     assert!(held() > 0, "the open index holds its table of blocks");
     drop(loaded);
+    // The sets of searches make room for a build, and for the index it made
+    // to be opened (#422); where they are all that does, still nothing else
+    // is evicted.
+    let sets = Arc::new(Sets(Mutex::new(None)));
+    let weak: Weak<dyn Evict> = Arc::downgrade(&(Arc::clone(&sets) as Arc<dyn Evict>));
+    register(weak);
+    let built = dir.join("built");
+    for (what, room) in [("built", budget()), ("opened", 1 << 20)] {
+        let taken = Hold::reserve_quietly(budget() - room).unwrap();
+        *sets.0.lock().unwrap() = Some(Hold::reserve_quietly(room).unwrap());
+        let loaded = explorer::prepare(&d, 1, &built, "db", &Progress::default()).unwrap();
+        assert_eq!(loaded.games(), 50, "{what}");
+        assert!(sets.0.lock().unwrap().is_none() && !flag.0.load(Ordering::SeqCst), "{what}");
+        drop((loaded, taken));
+    }
     assert_eq!(held(), 0, "the build returned what it reserved, and the index its table");
     std::fs::remove_dir_all(&dir).unwrap();
 }

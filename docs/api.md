@@ -230,20 +230,22 @@ snapshot to coordinate with. The bridge therefore promises:
 Name tables, sort orders, search results and suggestion counts are kept in
 memory within one budget, 1 GiB by default (`OSCHESS_BRIDGE_SEARCH_MIB` sets
 another, 16 to 65,536). Every structure reserves its bytes before it is
-allocated. When a new one does not fit, what other searches retained is
-dropped first and rebuilt when it is next needed; when it still does not fit,
-the request is answered `503 busy`. A structure larger than the whole budget
-is refused at once with `422 database_too_large`: a sort order needs 12 bytes
-per record while it is built and 4 bytes after, so the default budget sorts
-databases of up to about 89 million records. A Mega Database of 12 million
-records needs about 330 MB with three sort orders and the suggestion counts.
-The position index's move stream is not in the budget: it is mapped
-read-only, and its pages are the operating system's file cache, which drops
-them when memory is short and reads them again when they are needed. The games
-of a position that a list is narrowed to (`fen`) are in the budget: one bit
-per record while they are found, and 4 bytes a game in the list kept for
-paging. So are the sets kept of the records that a `q` beside a position
-selects: one bit per record, for the latest four searches.
+allocated. When a new one does not fit, what other searches retained is dropped
+first and rebuilt when it is next needed, the sets of records and the names
+before the sort orders and the rest; when it still does not fit, the request is
+answered `503 busy`. A structure larger than the whole budget is refused at
+once with `422 database_too_large`: a sort order needs 12 bytes per record
+while it is built and 4 bytes after, so the default budget sorts databases of
+up to about 89 million records. A Mega Database of 12 million records needs
+about 330 MB with three sort orders and the suggestion counts. The position
+index's move stream is not in the budget: it is mapped read-only, and its pages
+are the operating system's file cache, which drops them when memory is short
+and reads them again when they are needed. The games of a position that a list
+is narrowed to (`fen`) are in the budget: one bit per record while they are
+found, and 4 bytes a game in the list kept for paging. So are the sets kept of
+the records that a `q` beside a position selects: one bit per record, for the
+latest four searches. They only save time, and are the first to go where an
+answer or an index needs their room.
 
 Passes over a database run on workers shared by all requests: the machine's
 cores, at most 16, or `OSCHESS_BRIDGE_THREADS`. A search takes the workers that

@@ -72,13 +72,13 @@ pub fn route(app: &App, entry: &Entry, req: &Request) -> Response {
         return match narrowed(&open, &loaded, &board, &q) {
             Ok((stats, games)) => ok(render_with(&open.db, &board, stats, &loaded, Some(Filter { q: &q, games }))),
             Err(Narrowing::Search(e)) => crate::api::search_error(app, entry, open.generation, e),
-            Err(Narrowing::Index(Bad::Busy)) => busy(),
+            Err(Narrowing::Index(Bad::Busy | Bad::WorkersBusy)) => busy(),
             Err(Narrowing::Index(_)) => rebuilding(app, entry),
         };
     }
     match stats(&loaded, &board, &Cancel::never()) {
         Ok(stats) => ok(render(&open.db, &board, stats, &loaded)),
-        Err(Bad::Busy) => busy(),
+        Err(Bad::Busy | Bad::WorkersBusy) => busy(),
         Err(_) => rebuilding(app, entry),
     }
 }
@@ -164,7 +164,7 @@ pub(super) fn walk<K: Keep>(
     let words = selected.words();
     let all = games.map_or(u64::MAX, Members::count).min(selected.count());
     if all <= DEEP_GAMES_PER_WORKER as u64 {
-        let _worker = workers::one(cancel).map_err(|_| Bad::Busy)?;
+        let _worker = workers::one(cancel).map_err(unfinished)?;
         let _memory = Hold::reserve(K::BYTES).map_err(|_| Bad::Busy)?;
         let mut part = keep.part().ok_or(Bad::Busy)?;
         each(0..words, &mut part)?;
@@ -182,8 +182,17 @@ pub(super) fn walk<K: Keep>(
         }
         Ok(Ok(part))
     })
-    .map_err(|_| Bad::Busy)?;
+    .map_err(unfinished)?;
     parts.into_iter().collect()
+}
+
+/// Why workers did not finish a replay, which keeps what it finds damaged
+/// apart: none came free, or the memory or `cancel` stopped it.
+fn unfinished(e: SearchError) -> Bad {
+    match e {
+        SearchError::WorkersBusy => Bad::WorkersBusy,
+        _ => Bad::Busy,
+    }
 }
 
 /// The parts of the workers as one; `None` of none.
@@ -545,7 +554,7 @@ pub(super) fn replay_room(loaded: &Loaded, board: &Board) -> usize {
 /// thread, taken as one of the shared workers, when one worker would take
 /// them all, else on at most half of them, so that searches keep the rest.
 /// The parts; none when no game holds the structure. Either waits for its
-/// first worker as a search does, and is `Busy` when none comes free. A
+/// first worker as a search does, and is `WorkersBusy` when none comes free. A
 /// replay stops at its next game once `cancel` is, and the answer is then
 /// `Busy`; a stream found damaged is `Corrupt`.
 ///
@@ -570,7 +579,7 @@ pub(super) fn replay_with<K: Keep>(
     };
     if games.len() <= DEEP_GAMES_PER_WORKER {
         // Requests at once never replay on more threads than the workers.
-        let _worker = workers::one(cancel).map_err(|_| Bad::Busy)?;
+        let _worker = workers::one(cancel).map_err(unfinished)?;
         let _memory = Hold::reserve(K::BYTES).map_err(|_| Bad::Busy)?;
         let mut part = keep.part().ok_or(Bad::Busy)?;
         for &game in &games {
@@ -597,7 +606,7 @@ pub(super) fn replay_with<K: Keep>(
         }
         Ok(Ok(part))
     })
-    .map_err(|_| Bad::Busy)?;
+    .map_err(unfinished)?;
     parts.into_iter().collect()
 }
 

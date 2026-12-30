@@ -27,7 +27,7 @@ fn the_search_budget() {
 }
 
 /// A position of the games `games` of a database of `records`, whose finding
-/// takes `room` bytes besides their set, for which nothing gives way.
+/// takes `room` bytes besides their set, for which no sort order gives way.
 struct Found {
     games: std::ops::RangeInclusive<u32>,
     records: u32,
@@ -44,7 +44,7 @@ impl Position for Found {
     }
 
     fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
-        let _room = Hold::reserve_quietly(self.room)?;
+        let _room = Hold::reserve_sparing(self.room)?;
         let members = Members::new(self.records as usize + 1)?;
         self.games.clone().for_each(|n| assert!(members.insert(n)));
         Ok(members)
@@ -152,6 +152,15 @@ fn a_kept_order_is_not_evicted_for_a_set() {
     let found = search::select_position(&db, &idx, Some("moves:77"), None, date, &position).unwrap();
     assert_eq!((numbers(found.0), found.2), (vec![1], 50));
     assert_eq!(idx.scanned() - before, u64::from(heads::BLOCK_ROWS), "the position's block");
+    drop(taken);
+
+    // Not quite room for the position's set beside the names, which go first.
+    drop(search::select(&db, &idx, Some("white:Missing"), None, date).unwrap());
+    let taken = Hold::reserve_quietly(budget() - held() - SET + 64).unwrap();
+    let before = idx.scanned();
+    let position = Found { games: 1..=51, records: RECORDS, room: 0, scans: false };
+    let found = search::select_position(&db, &idx, None, None, date, &position).unwrap();
+    assert_eq!((found.2, idx.scanned() - before), (51, 0), "the order stays");
     drop(taken);
 
     // Room to find the position's games, but not beside the names: with

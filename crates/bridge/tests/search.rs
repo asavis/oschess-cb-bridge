@@ -193,6 +193,30 @@ fn a_request_superseded_as_it_ends_is_not_answered() {
     }
 }
 
+/// A list whose set is kept, and for which no worker came free as the games of
+/// the set were replayed, answers so: it does not wait for one again (#422).
+#[test]
+fn a_list_waits_for_a_worker_once() {
+    struct Waited;
+    impl Position for Waited {
+        fn key(&self) -> u64 {
+            1
+        }
+        fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+            panic!("another wait")
+        }
+        fn among(&self, _: &Members, _: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {
+            Err(SearchError::WorkersBusy)
+        }
+    }
+    let f = fixture("search-waits-once", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    unbusy(|| search::matching(&db, &idx, "tc:blitz")).unwrap();
+    let found = search::select_position(&db, &idx, Some("tc:blitz"), None, None, &Waited).map(|_| ());
+    assert!(matches!(found, Err(SearchError::WorkersBusy)), "{found:?}");
+}
+
 /// The numbers and the count before the search that `q` in `position` selects.
 fn in_position(db: &Base, idx: &Indexes, q: &str, position: &Found<'_>) -> (Vec<u32>, u64) {
     let found = unbusy(|| search::select_position(db, idx, Some(q), None, None, position)).unwrap();

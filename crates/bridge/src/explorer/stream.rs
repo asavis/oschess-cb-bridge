@@ -525,7 +525,7 @@ impl Stream {
             return Err(Bad::Corrupt("stream layout"));
         }
         let table_len = TABLE_ENTRY * blocks as usize;
-        let memory = Hold::reserve_quietly(table_len + blocks as usize * size_of::<Block>()).map_err(|r| {
+        let memory = Hold::reserve_past_sets(table_len + blocks as usize * size_of::<Block>()).map_err(|r| {
             if r == Refused::TooLarge { Bad::Corrupt("stream table larger than memory") } else { Bad::Busy }
         })?;
         let mut table = Vec::new();

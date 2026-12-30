@@ -113,14 +113,6 @@ impl Indexes {
         lock(&self.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone())
     }
 
-    /// Drops the names and the sets of searches that are kept, where what a
-    /// position needs has no room beside them and evicts nothing. Both are
-    /// made again sooner than a sort order.
-    fn forget_names(&self) {
-        [&self.players, &self.tournaments, &self.annotators, &self.titles].into_iter().for_each(clear);
-        lock(&self.sets).clear();
-    }
-
     /// Whether a heads file is set that passes still read.
     pub fn has_usable_heads(&self) -> bool {
         self.heads().is_some()
@@ -281,9 +273,8 @@ impl Evict for Indexes {
         if let Ok(mut results) = self.results.try_lock() {
             results.clear();
         }
-        if let Ok(mut sets) = self.sets.try_lock() {
-            sets.clear();
-        }
+        self.evict_sets();
+        self.evict_names();
         clear(&self.counts);
         clear(&self.player_ranks);
         clear(&self.annotator_ranks);
@@ -291,11 +282,17 @@ impl Evict for Indexes {
         clear(&self.player_groups);
         clear(&self.annotator_groups);
         clear(&self.tournament_groups);
-        clear(&self.players);
-        clear(&self.tournaments);
-        clear(&self.annotators);
-        clear(&self.titles);
         clear(&self.tournament_kinds);
+    }
+
+    fn evict_sets(&self) {
+        if let Ok(mut sets) = self.sets.try_lock() {
+            sets.clear();
+        }
+    }
+
+    fn evict_names(&self) {
+        [&self.players, &self.tournaments, &self.annotators, &self.titles].into_iter().for_each(clear);
     }
 }
 
@@ -485,7 +482,8 @@ fn selected<S: Store>(
 ///
 /// All of it only saves time: where the budget has no room for it beside what
 /// searches retained, the position's games are found first and the names are
-/// read then, as they are where the heads file is missing.
+/// read then, as they are where the heads file is missing. A wait for a worker
+/// that none came free for is not made again.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -518,9 +516,6 @@ fn games_among<S: Store>(
             if let Some(done) = unless_busy(done)?.flatten() {
                 return Ok(done);
             }
-        }
-        if Hold::reserve_quietly(room + set_bytes(db)).is_err() {
-            idx.forget_names();
         }
     }
     let members = position.games(ctl.cancel)?;
