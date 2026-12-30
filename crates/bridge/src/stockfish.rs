@@ -287,7 +287,7 @@ pub fn install(
         let installed = check_and_commit(data, build, transport, &zip, &staging, progress);
         if let Err(e) = &installed {
             let e = crate::log::naming(data, "the data folder", e);
-            crate::fault!("Stockfish {} was downloaded and not installed: {e}", build.version);
+            crate::fault!("Stockfish {} cannot be installed after its download: {e}", build.version);
         }
         installed
     })();
@@ -444,7 +444,7 @@ impl Transport for System {
         run_coded(curl, "curl.exe", "The download failed", QUIET).map(drop).map_err(|(code, why)| {
             if refused_by_curl(code) {
                 let why = crate::log::naming(&to, "its file", &why);
-                crate::fault!("the Stockfish download was refused: {why}");
+                crate::fault!("curl refused the Stockfish download: {why}");
             }
             why
         })
@@ -608,7 +608,7 @@ mod tests {
             let error = install(&dir, &TEST_BUILD, &fake(archive), &mut |_| {}).unwrap_err();
             assert!(error.contains("does not match"), "{error}");
             let raised = crate::log::testing::faults();
-            assert!(raised.iter().any(|f| f.2.ends_with(&format!("was downloaded and not installed: {error}"))));
+            assert!(raised.iter().any(|f| f.2.ends_with(&format!("cannot be installed after its download: {error}"))));
             assert!(!TEST_BUILD.dir(&dir).exists());
             assert_eq!(std::fs::read_dir(dir.join("engines")).unwrap().count(), 0);
         }

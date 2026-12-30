@@ -164,7 +164,7 @@ pub struct Context {
     /// The end of `bridge.log`, oldest line first.
     pub log: Vec<String>,
     /// Words no report may carry: the pairing code, the databases' names, the
-    /// data folder, the user's and the computer's names.
+    /// user's and the computer's names.
     pub private: Vec<String>,
 }
 
@@ -429,9 +429,27 @@ pub fn deliver(
 /// The most of the log's end [`log_tail`] reads.
 const LOG_TAIL_BYTES: u64 = 64 << 10;
 
+/// Whether an older version wrote `line` with a path or a value of the
+/// settings in it (#432). [`clean`] knows a path by its start, which a
+/// relative one lacks, so the whole line is left out. These are the words of
+/// the versions up to 1.2612.3001: a line of today says none of them.
+fn may_hold_a_path(line: &str) -> bool {
+    let failed_update = line
+        .split_once(" Stockfish update: ")
+        .is_some_and(|(_, said)| !["Stockfish ", "an older build ", "no worker "].iter().any(|s| said.starts_with(s)));
+    failed_update
+        || [
+            " left by a write that did not end",
+            " was downloaded and not installed: ",
+            " the Stockfish download was refused: ",
+        ]
+        .iter()
+        .any(|words| line.contains(words))
+}
+
 /// The last lines of the log at `path`, oldest first: from at most its last
-/// 64 KiB, without the line that cut runs through. None when it cannot be
-/// read.
+/// 64 KiB, without the line that cut runs through and those that
+/// [`may_hold_a_path`]. None when it cannot be read.
 pub fn log_tail(path: &Path) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
@@ -444,6 +462,7 @@ pub fn log_tail(path: &Path) -> Vec<String> {
     if from > 0 && !lines.is_empty() {
         lines.remove(0);
     }
+    lines.retain(|line| !may_hold_a_path(line));
     lines
 }
 
@@ -738,6 +757,38 @@ mod tests {
         assert_eq!(seen.len(), 1);
         let text = std::fs::read_to_string(outbox.seen()).unwrap();
         assert!(!text.contains("x.rs"), "a failure is named by a digest only");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The lines an older version wrote with a path stay out of a report, and
+    /// those around them and today's go (#432).
+    #[test]
+    fn an_older_versions_path_leaves_with_no_report() {
+        let dir = scratch("older");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("bridge.log");
+        let old = [
+            r"T1 removed MarkerTree\Games.pgn.oschess-tmp left by a write that did not end",
+            r"T1 MarkerTree\Games.pgn.oschess-tmp left by a write that did not end cannot be removed: denied",
+            r"T1 Stockfish 21 was downloaded and not installed: MarkerTree (1)/Profile\engines\stockfish-21: denied",
+            r"T1 Stockfish update: MarkerTree (1)/Profile\engines\stockfish-21: denied",
+            r"T1 Stockfish update: bridge.toml: line 1: not a value: \MarkerTree\PrivateEngine.exe",
+            r"T1 the Stockfish download was refused: The download failed (exit code: 23): MarkerTree\x.zip",
+        ];
+        let kept = [
+            "T1 the bridge 1.2612.3001 starts on port 39581",
+            "T1 Stockfish update: Stockfish 21 installed and chosen",
+            "T1 Stockfish update: an older build stays for now: stockfish-19: denied",
+            r"T2 Stockfish 21 cannot be installed after its download: the data folder\engines\stockfish-21: denied",
+            "T2 Stockfish is not updated: bridge.toml: line 1: not a value",
+            "T2 curl refused the Stockfish download: its file: denied",
+            "T2 removed what a write that did not end left beside database 0123456789abcdef",
+        ];
+        std::fs::write(&log, [&old[..], &kept[..]].concat().join("\r\n")).unwrap();
+        let context = Context { log: log_tail(&log), ..context() };
+        assert_eq!(context.log, kept);
+        let event = event(&window_report(), &context, [1; 16], UNIX_EPOCH);
+        assert!(!event.envelope.contains("Marker") && event.envelope.contains("T2 curl refused"), "{}", event.envelope);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

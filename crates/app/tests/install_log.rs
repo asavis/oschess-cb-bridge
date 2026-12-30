@@ -96,7 +96,7 @@ fn install() {
     let raised = RAISED.lock().unwrap().clone();
     assert_eq!(raised.len(), 1, "{raised:?}");
     let build = Path::new("the data folder").join("engines").join("stockfish-20");
-    let line = format!("Stockfish 20 was downloaded and not installed: {}: ", build.display());
+    let line = format!("Stockfish 20 cannot be installed after its download: {}: ", build.display());
     assert!(raised[0].starts_with(&line), "{raised:?}");
     let text = std::fs::read_to_string(data.join(log::FILE_NAME)).unwrap();
     assert_eq!(text.matches(&line).count(), 1, "{text}");
@@ -109,7 +109,7 @@ fn install() {
     };
     let context = Context { log: reports::log_tail(&data.join(log::FILE_NAME)), ..Context::default() };
     let event = reports::event(&report, &context, [1; 16], UNIX_EPOCH);
-    assert_eq!(event.envelope.matches("was downloaded and not installed").count(), 3, "{}", event.envelope);
+    assert_eq!(event.envelope.matches("cannot be installed after its download").count(), 3, "{}", event.envelope);
     for held in [&text, &raised[0], &event.envelope] {
         assert!(!held.contains("Sensitive") && !held.contains("Profile"), "{held}");
     }

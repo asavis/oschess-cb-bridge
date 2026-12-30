@@ -199,9 +199,6 @@ fn context(reporter: &Reporter) -> Context {
 /// The context of a report from the data folder `data`, with the app's
 /// `language`, its `uptime` and the `private` words the app knows.
 fn context_with(data: &Path, language: &'static str, uptime: Duration, mut private: Vec<String>) -> Context {
-    // As a relative `OSCHESS_BRIDGE_HOME` spells it: a log line from before
-    // #432 may hold it, and `clean` knows a path by its start alone.
-    private.push(data.display().to_string());
     private.extend(["USERNAME", "COMPUTERNAME"].into_iter().filter_map(|name| std::env::var(name).ok()));
     let channel = if channel().is_store() { "store" } else { "direct" };
     Context {

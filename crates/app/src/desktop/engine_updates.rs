@@ -98,8 +98,7 @@ fn look(app: &AppHandle) {
             );
         }
         Ok(Outcome::Off | Outcome::Current | Outcome::NotOurs) => {}
-        // Its files are all in the data folder: the settings and the builds.
-        Err(e) => bridge::log!("Stockfish update: {}", bridge::log::naming(&data, "the data folder", &e)),
+        Err(e) => bridge::log!("Stockfish is not updated: {e}"),
     }
     notice_offer(app, &shared.strings, &data, &config_path, arch);
 }
