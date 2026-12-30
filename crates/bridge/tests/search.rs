@@ -62,10 +62,19 @@ fn corpus_failures(db: &Base, idx: &Indexes) -> Vec<String> {
     let lines = block("corpus");
     assert!(lines.len() > 50, "the corpus was read");
     let mut failures = Vec::new();
+    let every: Vec<u32> = (1..=db.record_count()).collect();
     for line in lines {
         let (q, want) = line.rsplit_once("=>").unwrap();
         let (q, want) = (q.trim(), want.trim());
-        let got = match numbers(db, idx, q) {
+        let found = numbers(db, idx, q);
+        // A position's few games are read and tested one by one (#422), with
+        // the answers of a pass.
+        if let Ok(pass) = &found
+            && *pass != in_position(db, idx, q, &Found::of(&every)).0
+        {
+            failures.push(format!("{q:?}: other games in a position of every record than {pass:?}"));
+        }
+        let got = match found {
             Ok(v) if v.is_empty() => "none".to_string(),
             Ok(v) => v.iter().map(u32::to_string).collect::<Vec<_>>().join(" "),
             Err(qualifier) => format!("unsupported {qualifier}"),
@@ -124,25 +133,41 @@ fn a_search_set_is_found_once_and_kept_with_the_latest() {
     assert_eq!(after.iter().collect::<Vec<_>>(), [7, 10]);
 }
 
-/// A position of the records `games`, found after `before` ran.
-struct Found<'a>(&'a [u32], &'a dyn Fn());
+/// A position of the records `games`, known to have `known` of them before
+/// they are found, and found after `before` ran.
+struct Found<'a> {
+    games: &'a [u32],
+    known: u64,
+    before: &'a dyn Fn(),
+}
+
+impl<'a> Found<'a> {
+    fn of(games: &'a [u32]) -> Found<'a> {
+        Found { games, known: 0, before: &|| () }
+    }
+}
 
 impl Position for Found<'_> {
     fn key(&self) -> u64 {
-        self.0.iter().map(|&n| u64::from(n)).sum()
+        self.games.iter().map(|&n| u64::from(n)).sum()
+    }
+
+    fn at_least(&self) -> Result<u64, SearchError> {
+        Ok(self.known)
     }
 
     fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
-        self.1();
-        let members = Members::new(100)?;
-        self.0.iter().for_each(|&n| assert!(members.insert(n)));
+        (self.before)();
+        let members = Members::new(self.games.iter().max().map_or(0, |&n| n as usize + 1))?;
+        self.games.iter().for_each(|&n| assert!(members.insert(n)));
         Ok(members)
     }
 }
 
 /// A request superseded while its position's games are found, with nothing
 /// left to look at after, answers `Superseded` (#422): with a search whose set
-/// is kept, with none, and for a position without games. Nothing is kept of it.
+/// is kept, with another, with none, and for a position without games. Nothing
+/// is kept of it.
 #[test]
 fn a_request_superseded_as_it_ends_is_not_answered() {
     let f = fixture("search-superseded-late", &[]);
@@ -150,10 +175,11 @@ fn a_request_superseded_as_it_ends_is_not_answered() {
     let idx = Indexes::default();
     unbusy(|| search::matching(&db, &idx, "tc:blitz")).unwrap();
     let newer = || drop(search::select(&db, &idx, Some(""), Some("tab"), None).unwrap());
-    for q in [Some("tc:blitz"), None] {
+    for q in [Some("tc:blitz"), Some("tc:rapid"), None] {
         for games in [&[3, 7, 10][..], &[]] {
-            let list = |then: &dyn Fn()| {
-                unbusy(|| search::select_position(&db, &idx, q, Some("tab"), None, &Found(games, then)))
+            let list = |before: &dyn Fn()| {
+                let position = Found { before, ..Found::of(games) };
+                unbusy(|| search::select_position(&db, &idx, q, Some("tab"), None, &position))
             };
             let superseded = list(&newer).map(|_| ());
             assert!(matches!(superseded, Err(SearchError::Superseded)), "{q:?} {games:?}: {superseded:?}");
@@ -165,26 +191,50 @@ fn a_request_superseded_as_it_ends_is_not_answered() {
     }
 }
 
-/// A position without games needs no pass for the search beside it; one with
-/// games needs one, and the next positions none (#422).
+/// The numbers and the count before the search that `q` in `position` selects.
+fn in_position(db: &Base, idx: &Indexes, q: &str, position: &Found<'_>) -> (Vec<u32>, u64) {
+    let found = unbusy(|| search::select_position(db, idx, Some(q), None, None, position)).unwrap();
+    let Selection::Numbers(numbers) = found.0 else { panic!("a search selects numbers") };
+    (numbers.to_vec(), found.2)
+}
+
+/// The few games of a position are tested against the search beside it with no
+/// pass over the database. One known to have many needs one, and the next
+/// positions none (#422).
 #[test]
 fn a_position_needs_one_pass_for_its_search_at_most() {
     let f = fixture("search-position-passes", &[]);
     let db = Base::open(f.dir().join("db.2cbh")).unwrap();
     let idx = Indexes::default();
-    let list = |games: &[u32]| {
-        let found =
-            unbusy(|| search::select_position(&db, &idx, Some("tc:blitz"), None, None, &Found(games, &|| ()))).unwrap();
-        let Selection::Numbers(numbers) = found.0 else { panic!("a search selects numbers") };
-        (numbers.to_vec(), found.2)
-    };
-    assert_eq!(list(&[]), (vec![], 0));
-    assert_eq!(idx.scanned(), 0, "no game, no pass");
-    assert_eq!(list(&[3, 7]), (vec![7], 2));
+    let list = |games: &[u32], known| in_position(&db, &idx, "tc:blitz", &Found { known, ..Found::of(games) });
+    assert_eq!(list(&[], 0), (vec![], 0));
+    assert_eq!(list(&[3, 7], 2), (vec![7], 2));
+    assert_eq!(idx.scanned(), 0, "few games, no pass");
+    assert_eq!(list(&[4, 7, 10], 5000), (vec![7, 10], 3));
     let once = idx.scanned();
     assert!(once > 0);
-    assert_eq!(list(&[4, 7, 10]), (vec![7, 10], 3));
+    assert_eq!(list(&[4, 7], 5000), (vec![7], 2));
+    assert_eq!(list(&[3, 10], 0), (vec![10], 2));
     assert_eq!(idx.scanned(), once, "the search's set was kept");
+}
+
+/// A position found to have many games, more than was known, has its search
+/// evaluated by one pass too, not game by game (#422).
+#[test]
+fn a_position_found_to_have_many_games_needs_one_pass() {
+    let mut b = Builder::new();
+    let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
+    for n in 1..=3000i16 {
+        put(b.game(e4), 0x8a, &(n % 100).to_le_bytes());
+    }
+    b.lid(lid(&["x".to_string()], &[], &[]));
+    let f = b.write("search-position-many");
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    let many: Vec<u32> = (1..=2000).collect();
+    let want: Vec<u32> = (0..20).map(|n| n * 100 + 7).collect();
+    assert_eq!(in_position(&db, &idx, "moves:7", &Found::of(&many)), (want, 2000));
+    assert_eq!(idx.scanned(), 3000);
 }
 
 /// [`unbusy`] asks a call again while it answers `WorkersBusy`, returns the
@@ -269,6 +319,7 @@ fn texts_and_analyses_by_their_own_layout() {
     assert_eq!(q("steinitz"), [4, 9, 12], "a word finds the author");
     assert_eq!(q("player:tal"), [7, 10], "players are game fields");
     assert_eq!(q("-result:1-0 steinitz"), [4], "a game-only term leaves them out, negated too");
+    assert_eq!(q("-result:1-0 openings"), Vec::<u32>::new(), "an analysis no less than a guiding text");
     assert_eq!(q("sort:tournament")[..3], [12, 8, 9], "titles sort among tournaments");
     assert_eq!(q("sort:annotator")[7..], [3, 5, 12, 10, 11], "authors sort as annotators");
     assert_eq!(q("sort:white")[..3], [8, 11, 12], "no other key: first ascending, by number");

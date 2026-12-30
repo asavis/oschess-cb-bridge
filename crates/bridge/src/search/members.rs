@@ -73,6 +73,23 @@ impl Members {
         }
     }
 
+    /// Takes out every number that `keep` does not hold for, asked in
+    /// ascending order; stops at its first error.
+    pub fn try_retain<E>(&mut self, mut keep: impl FnMut(u32) -> Result<bool, E>) -> Result<(), E> {
+        for (i, w) in self.words.iter_mut().enumerate() {
+            let w = w.get_mut();
+            let mut left = *w;
+            while left != 0 {
+                let bit = left.trailing_zeros();
+                if !keep((i * 64) as u32 + bit)? {
+                    *w &= !(1 << bit);
+                }
+                left &= left - 1;
+            }
+        }
+        Ok(())
+    }
+
     /// The bits of word `word` whose numbers are below the bound.
     fn below(&self, word: usize) -> u64 {
         match self.len.saturating_sub(word.saturating_mul(64)) {
@@ -178,10 +195,9 @@ pub trait Position {
     /// shared workers; `Superseded` once `cancel` is.
     fn games(&self, cancel: &Cancel) -> Result<Members, SearchError>;
 
-    /// Whether finding the position's games scans every game of the database,
-    /// which [`Position::among`] may save.
-    fn scans(&self) -> Result<bool, SearchError> {
-        Ok(false)
+    /// How many games the position is known to have, before they are found.
+    fn at_least(&self) -> Result<u64, SearchError> {
+        Ok(0)
     }
 
     /// The position's games among `selected`, and how many it has in all,

@@ -107,6 +107,11 @@ impl Indexes {
         *lock(&self.heads) = Some(heads);
     }
 
+    /// The records of the search whose text as read is `key`, when kept.
+    fn set(&self, key: &str) -> Option<Arc<Members>> {
+        lock(&self.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone())
+    }
+
     /// Whether a heads file is set that passes still read.
     pub fn has_usable_heads(&self) -> bool {
         self.heads().is_some()
@@ -434,7 +439,7 @@ fn selected<S: Store>(
                     let games = members.count();
                     (members, games)
                 }
-                false => games_among(position, cancel, || set_of(db, idx, &ctl, &query, q))?,
+                false => games_among(db, idx, &ctl, (&query, q), position)?,
             };
             (members_in(db, idx, &ctl, &members, members.count(), sort)?, games)
         }
@@ -456,27 +461,43 @@ fn selected<S: Store>(
     Ok((Selection::Numbers(numbers), sort, games))
 }
 
-/// The games of `position` that are in the set `selected` gives, and how many
-/// it has in all. The set may cost a pass over the database: it is asked for
-/// first only where it can save a scan of every game, and not at all for a
-/// position that no game reaches.
-fn games_among(
+/// Games of a position up to which each is tested against a search whose set
+/// is not kept, in less time than a pass over the database takes to find it.
+const TESTED: u64 = 1024;
+
+/// The games of `position` that `query` matches, whose text as read is `key`,
+/// and how many the position has in all. The set of the search is asked for
+/// where it is kept, or where the position has more than [`TESTED`] games:
+/// first when the position is known to, as it may save a scan of every game.
+/// The games of any other position are read and tested one by one.
+fn games_among<S: Store>(
+    db: &S,
+    idx: &Indexes,
+    ctl: &Control<'_>,
+    (query, key): (&Query, &str),
     position: &dyn Position,
-    cancel: &Cancel,
-    selected: impl Fn() -> Result<Arc<Members>, SearchError>,
 ) -> Result<(Members, u64), SearchError> {
-    let mut set = None;
-    if position.scans()? {
-        let selected = selected()?;
-        if let Some(found) = position.among(&selected, cancel)? {
-            return Ok(found);
-        }
-        set = Some(selected);
+    let set = match idx.set(key) {
+        None if position.at_least()? > TESTED => Some(set_of(db, idx, ctl, query, key)?),
+        kept => kept,
+    };
+    if let Some(set) = &set
+        && let Some(found) = position.among(set, ctl.cancel)?
+    {
+        return Ok(found);
     }
-    let mut members = position.games(cancel)?;
+    let mut members = position.games(ctl.cancel)?;
     let games = members.count();
-    if games > 0 {
-        members.intersect(&*set.map_or_else(selected, Ok)?);
+    match set {
+        Some(set) => members.intersect(&set),
+        None if games > TESTED => members.intersect(&*set_of(db, idx, ctl, query, key)?),
+        None if games > 0 => with_matcher(db, idx, ctl, query, |matcher| {
+            members.try_retain(|n| match ctl.cancel.is_cancelled() {
+                true => Err(SearchError::Superseded),
+                false => Ok(matcher.matches(&db.record(n)?)),
+            })
+        })?,
+        None => {}
     }
     Ok((members, games))
 }
@@ -660,7 +681,8 @@ fn matching_in<S: Store>(db: &S, idx: &Indexes, q: &str) -> Result<Option<Arc<Me
 }
 
 /// The records `query` selects, whose text as read is `key`
-/// ([`query::read`]): the set kept under that text, else found by one pass and kept with the latest [`KEPT_SETS`].
+/// ([`query::read`]): the set kept under that text, else found by one pass
+/// and kept with the latest [`KEPT_SETS`].
 fn set_of<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -668,7 +690,7 @@ fn set_of<S: Store>(
     query: &Query,
     key: &str,
 ) -> Result<Arc<Members>, SearchError> {
-    if let Some(set) = lock(&idx.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone()) {
+    if let Some(set) = idx.set(key) {
         return Ok(set);
     }
     let set = Arc::new(marked(db, idx, ctl, query)?);

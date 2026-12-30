@@ -682,14 +682,15 @@ read from it, in about 2 ms.
 
 With `q`, the records it selects are kept as a set, which the explorer shares,
 so a list of the next position under the same `q` needs no pass over the
-database's headers (#422). When `q` selects at most one record in 32, one
-player's games for example, and more than twelve games reach the position
-within its first 20 plies, those plies are not replayed for every game that can
-reach it: only the selected games are, from their start until they reach it.
-The games that may first reach it beyond ply 20 are still replayed, for
-`position.games`. On 4,000,000 generated games, once the set of a player's
-games was kept, a first window of them in a position took 0.3-2.4 ms, and
-3.4-13 ms before.
+database's headers (#422). Without a kept set, a position of at most 1,024
+games needs none either: each of its games is tested on its own. When `q`
+selects at most one record in 32, one player's games for example, and more than
+twelve games reach the position within its first 20 plies, those plies are not
+replayed for every game that can reach it: only the selected games are, from
+their start until they reach it. The games that may first reach it beyond ply
+20 are still replayed, for `position.games`. On 4,000,000 generated games, once
+the set of a player's games was kept, a first window of them in a position took
+0.3-2.4 ms, and 3.4-13 ms before.
 
 #### Games of a fragment
 

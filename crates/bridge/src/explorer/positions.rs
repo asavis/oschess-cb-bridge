@@ -73,8 +73,8 @@ impl Position for Games<'_> {
         games(self.loaded, self.board, cancel)
     }
 
-    fn scans(&self) -> Result<bool, SearchError> {
-        scans(self.loaded, self.board)
+    fn at_least(&self) -> Result<u64, SearchError> {
+        in_tree(self.loaded, self.board)
     }
 
     fn among(&self, selected: &Members, cancel: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {
@@ -91,11 +91,12 @@ impl Position for Games<'_> {
     }
 }
 
-/// Whether finding the games of `board` in the index `loaded` scans every game
-/// ([`scan`]): more reach it within the tree's plies than the tree names.
-fn scans(loaded: &Loaded, board: &Board) -> Result<bool, SearchError> {
+/// How many games of the index `loaded` reach `board` within the tree's plies.
+/// More than the tree names ([`TOP_GAMES`]) are found by a scan of every game
+/// ([`scan`]).
+fn in_tree(loaded: &Loaded, board: &Board) -> Result<u64, SearchError> {
     let tree = loaded.lookup(board.hash()).map_err(damaged)?;
-    Ok(tree.is_some_and(|tree| tree.counts.games > TOP_GAMES as u64))
+    Ok(tree.map_or(0, |tree| tree.counts.games))
 }
 
 /// Records of the stream a scan passes in the time that one game takes to be
@@ -105,7 +106,7 @@ const SCANNED_A_REPLAY: u64 = 32;
 /// How many games of the index `loaded` reach `board`, when `selected` holds
 /// so few that replaying each of them is less work than finding the games of
 /// the position (#422): the position's games within the tree's plies are then
-/// found by a scan of every game ([`scans`]). `None` when it holds more, and
+/// found by a scan of every game ([`in_tree`]). `None` when it holds more, and
 /// when finding them needs no scan. Counting them still replays the games that
 /// may reach the position beyond those plies, selected or not, as the
 /// explorer does. `Superseded` once `cancel` is.
@@ -119,7 +120,9 @@ pub(super) fn few(
     if cancel.is_cancelled() {
         return Err(SearchError::Superseded);
     }
-    if selected.count().saturating_mul(SCANNED_A_REPLAY) > u64::from(loaded.records()) || !scans(loaded, board)? {
+    if selected.count().saturating_mul(SCANNED_A_REPLAY) > u64::from(loaded.records())
+        || in_tree(loaded, board)? <= TOP_GAMES as u64
+    {
         return Ok(None);
     }
     let stats = stats(loaded, board, cancel).map_err(|e| stopped(e, cancel))?;

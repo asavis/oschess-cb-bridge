@@ -301,15 +301,16 @@ impl<'a> Matcher<'a> {
     }
 
     pub fn matches(&self, r: &impl Head) -> bool {
-        let other = r.other().map(|(title, author)| Other {
-            title: self.titles.map_or(title, |t| t.slot(title)),
-            author,
-            analysis: r.kind() == RecordKind::Analysis,
-        });
-        if other.as_ref().is_some_and(|o| self.games_only || (self.texts_out && !o.analysis)) {
-            return false;
-        }
-        self.terms.iter().all(|t| t.tests.iter().any(|test| test.holds(r, other.as_ref())) != t.negated)
+        // Nearly every record is a game: its tests are compiled apart from
+        // those of the others, and take half the time (#422).
+        let Some((title, author)) = r.other() else {
+            return self.terms.iter().all(|t| t.tests.iter().any(|test| test.holds(r)) != t.negated);
+        };
+        let title = self.titles.map_or(title, |t| t.slot(title));
+        let other = Other { title, author, analysis: r.kind() == RecordKind::Analysis };
+        !self.games_only
+            && (other.analysis || !self.texts_out)
+            && self.terms.iter().all(|t| t.tests.iter().any(|test| test.holds_for(r, &other)) != t.negated)
     }
 }
 
@@ -354,19 +355,24 @@ fn date_test(v: &Value) -> Test {
 }
 
 impl Test {
-    fn holds(&self, r: &impl Head, other: Option<&Other>) -> bool {
-        if let Some(o) = other {
-            match self {
-                Test::Text { players, annotators, titles, .. } => {
-                    return titles.contains_id(o.title) || annotators.as_ref().unwrap_or(players).contains_id(o.author);
-                }
-                Test::Event { titles, .. } => return titles.contains_id(o.title),
-                Test::Players(set, Role::Annotator) => return set.contains_id(o.author),
-                // An analysis's date and moves read as a game's (#349).
-                Test::Date { .. } | Test::DateContains(_) | Test::Moves(_) if o.analysis => {}
-                _ => return false,
+    /// Whether it holds for `r`, a guiding text or an analysis, whose own
+    /// fields are `other`.
+    fn holds_for(&self, r: &impl Head, other: &Other) -> bool {
+        match self {
+            Test::Text { players, annotators, titles, .. } => {
+                titles.contains_id(other.title) || annotators.as_ref().unwrap_or(players).contains_id(other.author)
             }
+            Test::Event { titles, .. } => titles.contains_id(other.title),
+            Test::Players(set, Role::Annotator) => set.contains_id(other.author),
+            // An analysis's date and moves read as a game's (#349).
+            Test::Date { .. } | Test::DateContains(_) | Test::Moves(_) if other.analysis => self.holds(r),
+            _ => false,
         }
+    }
+
+    /// Whether it holds for `r`, a game.
+    #[inline]
+    fn holds(&self, r: &impl Head) -> bool {
         match self {
             Test::Text { players, annotators, tournaments, .. } => {
                 tournaments.contains_id(r.tournament())
