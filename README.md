@@ -29,7 +29,7 @@ the versions before it:
 | PGN | `.pgn` | any program |
 
 ChessBase databases are only read, never changed. A PGN file changes only when
-you save a game into it in oschess.
+you add a game to it, or replace or delete one of its games, in oschess.
 
 ## Install
 
@@ -219,9 +219,10 @@ owner's order.
 ### Privacy
 
 The bridge collects no information about you, and about your databases and your
-computer only what a failure report holds. It serves your databases only to the
-oschess page in a browser on the same computer, over the loopback address
-`127.0.0.1`, and only to a browser that holds the pairing code.
+computer only what a failure report holds. It serves your databases only to
+programs on the same computer, over the loopback addresses `127.0.0.1` and
+`::1`, and only to one that has the pairing code. Of the web pages in a browser
+it answers only oschess's own and those of sites you allow in `bridge.toml`.
 
 It goes online for its own updates, for Stockfish, for Microsoft's WebView2
 runtime where Windows lacks it, and to send oschess a report when something of

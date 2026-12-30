@@ -1,11 +1,17 @@
 # Privacy
 
 The bridge collects no information about you, and about your databases and your
-computer only what a failure report below holds. It opens ChessBase databases
-read-only and changes a PGN file only when you save a game into it in oschess.
-It serves your databases only to the oschess page in a browser on the same
-computer, over the loopback address `127.0.0.1`, and only to a browser that
-holds the pairing code.
+computer only what a failure report below holds.
+
+It opens ChessBase databases read-only. It changes a PGN file only when a game
+in it is added, replaced or deleted, as you do in oschess.
+
+It serves your databases only to programs on the same computer, over the
+loopback addresses `127.0.0.1` and `::1`, and only to one that has the pairing
+code. Of the web pages in a browser it answers only oschess's own and those of
+sites you allow under `origins` in `bridge.toml`. Any other program on your
+computer that has the pairing code can do what the oschess page can: read your
+databases and write to your PGN files.
 
 It goes online for these things alone. As with any connection, the server sees
 your internet address.
@@ -16,10 +22,10 @@ your internet address.
   carry nothing about you or your databases. «Update automatically» turns the
   automatic looks off.
 - **Stockfish**, when you ask for it, and at the same times while «Update
-  Stockfish automatically» is on: the bridge asks GitHub which release is the
-  newest and downloads the official build once it is a week old, or the build
-  named in the bridge's own release. The requests carry nothing about you or
-  your databases.
+  Stockfish automatically» is on, and when you turn that on: the bridge asks
+  GitHub which release is the newest and downloads the official build once it is
+  a week old, or the build named in the bridge's own release. The requests carry
+  nothing about you or your databases.
 - **WebView2**: the installer from this repository downloads Microsoft's runtime
   from Microsoft when Windows lacks it.
 - **Failure reports** to oschess's error tracker, `glitchtip.oschess.org`. They
