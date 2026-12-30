@@ -182,6 +182,15 @@ pub fn build_base(
     crate::store::with_store!(db, s => build(s, generation, path, still))
 }
 
+/// The blocks of `records` records: the first record of each and how many it
+/// has.
+fn blocks(records: u32) -> impl Iterator<Item = (u32, usize)> {
+    (0..records.div_ceil(BLOCK_ROWS)).map(move |block| {
+        let before = block * BLOCK_ROWS;
+        (before + 1, (records - before).min(BLOCK_ROWS) as usize)
+    })
+}
+
 /// Writes the file; `false` when a record does not fit a row or the database
 /// changed meanwhile.
 fn write<S: Store>(
@@ -202,12 +211,10 @@ fn write<S: Store>(
     let mut crcs = Vec::with_capacity(records.div_ceil(BLOCK_ROWS) as usize * 4);
     let mut sample = Vec::new();
     let mut next = sampled(records).peekable();
-    let mut first = 1u32;
-    while first <= records {
+    for (first, want) in blocks(records) {
         if !still() {
             return Ok(false);
         }
-        let want = (records - first + 1).min(BLOCK_ROWS) as usize;
         let read =
             db.read_records(first, &mut buf[..want * S::HEAD_BYTES]).map_err(|e| crate::log::error(&e))? as usize;
         if read != want {
@@ -226,7 +233,6 @@ fn write<S: Store>(
         while let Some(n) = next.next_if(|&n| n - first < read as u32) {
             sample.extend_from_slice(&block[(n - first) as usize * ROW..][..ROW]);
         }
-        first += read as u32;
     }
     let table = [crcs, sample].concat();
     out.write_all(&table).map_err(io)?;
@@ -537,6 +543,17 @@ mod tests {
         assert!(path(&dir, &id).exists() && !partial.exists());
         drop((open, entry, catalog));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The blocks hold every record once, up to the last number there is.
+    #[test]
+    fn the_blocks_hold_every_record() {
+        assert_eq!(blocks(0).count(), 0);
+        assert_eq!(blocks(1).collect::<Vec<_>>(), [(1, 1)]);
+        assert_eq!(blocks(BLOCK_ROWS).collect::<Vec<_>>(), [(1, BLOCK_ROWS as usize)]);
+        assert_eq!(blocks(BLOCK_ROWS + 1).last(), Some((BLOCK_ROWS + 1, 1)));
+        assert_eq!(blocks(u32::MAX).last(), Some((u32::MAX - BLOCK_ROWS + 2, BLOCK_ROWS as usize - 1)));
+        assert_eq!(blocks(u32::MAX).map(|(_, count)| count as u64).sum::<u64>(), u64::from(u32::MAX));
     }
 
     #[test]

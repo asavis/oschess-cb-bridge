@@ -522,9 +522,11 @@ fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(
 
 /// Whether the budget holds `sets` sets of the database's records beside a
 /// pass's buffers without evicting what searches retained, a sort order above
-/// all: to build one again takes longer than a set saves, and more room.
+/// all: to build one again takes longer than a set saves, and more room. It
+/// is asked with everything else the pass needs already held.
 fn room_for<S: Store>(db: &S, sets: usize) -> bool {
-    let bytes = sets * Members::bytes(db.record_count() as usize + 1) + workers::threads() * BATCH_BYTES;
+    let buffers = workers::most(workers::threads(), BATCH_BYTES) * BATCH_BYTES;
+    let bytes = sets * Members::bytes(db.record_count() as usize + 1) + buffers;
     Hold::reserve_quietly(bytes).is_ok()
 }
 
@@ -863,25 +865,31 @@ fn search<S: Store>(
     query: &Query,
     sort: Sort,
 ) -> Result<Held<Vec<u32>>, SearchError> {
+    let found = Mutex::new(Hold::default());
+    let (set, parts) = with_matcher(db, idx, ctl, query, |matcher| {
+        if sort.key != SortKey::Number && room_for(db, 1) {
+            return Ok((Some(marked(db, ctl, matcher, None)?), Vec::new()));
+        }
+        let list = |_| Ok((Vec::new(), Allowance::new(&found)));
+        Ok((None, scan::scan(db, ctl, list, &Matching(matcher), |_| {})?))
+    })?;
+    let parts: Vec<Vec<u32>> = parts.into_iter().map(|(numbers, _)| numbers).collect();
     if sort.key != SortKey::Number {
-        let set = match room_for(db, 1) {
-            true => with_matcher(db, idx, ctl, query, |matcher| marked(db, ctl, matcher, None))?,
-            // The matches are listed first, and the set is made of them once
-            // the workers have returned their buffers.
-            false => {
-                let numbers = search(db, idx, ctl, query, Sort { key: SortKey::Number, descending: false })?;
+        let set = match set {
+            Some(set) => set,
+            // The set is made of the matches listed, once the workers have
+            // returned their buffers.
+            None => {
                 let set = Members::new(db.record_count() as usize + 1)?;
-                numbers.iter().for_each(|&n| _ = set.insert(n));
+                let mut marks = WordMarks::adding(&set);
+                parts.iter().flatten().for_each(|&n| marks.mark(n));
+                drop(marks);
                 set
             }
         };
+        drop((parts, found));
         return members_in(db, idx, ctl, &set, set.count(), sort);
     }
-    let found = Mutex::new(Hold::default());
-    let parts = with_matcher(db, idx, ctl, query, |matcher| {
-        scan::scan(db, ctl, |_| Ok((Vec::new(), Allowance::new(&found))), &Matching(matcher), |_| {})
-    })?;
-    let parts: Vec<Vec<u32>> = parts.into_iter().map(|(numbers, _)| numbers).collect();
     let matches: usize = parts.iter().map(Vec::len).sum();
     let mut hold = Hold::reserve(matches * 4)?;
     let mut out: Vec<u32> = Vec::new();

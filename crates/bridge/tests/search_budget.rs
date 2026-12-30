@@ -9,7 +9,7 @@ use bridge::search::memory::{Cancel, Hold, budget, held};
 use bridge::search::query::Sort;
 use bridge::search::workers::{taken, threads};
 use bridge::search::{self, BATCH_BYTES, Indexes, Members, Position, SearchError, Selection, SuggestField, Suggestion};
-use cbformat::fixture::{Builder, quiet};
+use cbformat::fixture::{Builder, lid_with, quiet, strings};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::v2::HEADER_RECORD_SIZE;
 use cbformat::view::Base;
@@ -106,10 +106,13 @@ fn a_kept_order_is_not_evicted_for_a_set() {
         return;
     }
     const RECORDS: u32 = 800_000;
-    const SET: usize = RECORDS as usize / 8;
+    const SET: usize = (RECORDS as usize + 1).div_ceil(64) * 8;
     let mut b = Builder::new();
     let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
-    put(b.game(e4), 0x8a, &77i16.to_le_bytes());
+    let game = b.game(e4);
+    put(game, 0x8a, &77i16.to_le_bytes());
+    put(game, 0x18, &500i64.to_le_bytes());
+    b.lid(lid_with(64, 1_000, &[(0, 500, strings(&["Solo", "Ann"]))]));
     let f = b.write("budget-kept-order");
     let file = std::fs::OpenOptions::new().write(true).open(f.dir().join("db.2cbh")).unwrap();
     file.set_len((u64::from(RECORDS) + 1) * 192).unwrap();
@@ -130,6 +133,15 @@ fn a_kept_order_is_not_evicted_for_a_set() {
     let taken = Hold::reserve_quietly(budget() - held() - BATCH_BYTES - SET * 3 / 4).unwrap();
     let before = idx.scanned();
     let found = search::select(&db, &idx, Some("moves:77"), None, date).unwrap();
+    assert_eq!((numbers(found.0), idx.scanned() - before), (vec![1], u64::from(RECORDS)), "one pass");
+    drop(taken);
+
+    // Room for the buffer and a set, but not for the players that the search
+    // finds beside them, a bit each.
+    drop(search::select(&db, &idx, Some("white:Missing"), None, date).unwrap());
+    let taken = Hold::reserve_quietly(budget() - held() - BATCH_BYTES - SET - 64).unwrap();
+    let before = idx.scanned();
+    let found = search::select(&db, &idx, Some("white:Solo"), None, date).unwrap();
     assert_eq!((numbers(found.0), idx.scanned() - before), (vec![1], u64::from(RECORDS)), "one pass");
     drop(taken);
 
