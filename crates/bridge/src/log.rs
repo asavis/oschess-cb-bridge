@@ -132,7 +132,8 @@ pub fn fault(file: &'static str, line: u32, message: fmt::Arguments<'_>) {
 
 /// Sends the lines from now on to `bridge.log` in `dir` as well, making the
 /// folder when it is missing. A log over [`CAP`] is moved aside to
-/// `bridge.log.1` first. When the file cannot be opened, lines go to standard
+/// `bridge.log.1` first, and the lines there lose the paths an older version
+/// wrote ([`clean`]). When the file cannot be opened, lines go to standard
 /// error alone.
 pub fn open(dir: &Path) {
     let mut file = lock(&FILE);
@@ -155,7 +156,23 @@ fn open_file(dir: &Path) -> std::io::Result<File> {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > CAP) {
         let _ = std::fs::rename(&path, dir.join(OLD_FILE_NAME));
     }
+    for name in [FILE_NAME, OLD_FILE_NAME] {
+        clean(&dir.join(name));
+    }
     OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Takes the paths out of the log at `path`. The versions before #432 wrote
+/// some, and a user attaches the log as it is. A log without any is left
+/// alone, and so is one that cannot be read or replaced: the bridge starts all
+/// the same.
+fn clean(path: &Path) {
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let text = String::from_utf8_lossy(&bytes);
+    let cleaned = without_paths(&text);
+    if cleaned != text {
+        let _ = crate::files::write_atomic(path, cleaned.as_bytes());
+    }
 }
 
 /// Writes `message`, without the paths in it, as a line, after the time: to the
@@ -527,6 +544,25 @@ mod tests {
         assert_eq!(raised.len(), 1, "{raised:?}");
         assert_eq!(raised[0].2, format!("{token} fault <path>: denied"));
         drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The log an older version left loses its paths when it is opened, the one
+    /// moved aside as well, and keeps its other lines (#432).
+    #[test]
+    fn an_older_log_loses_its_paths() {
+        let dir = folder("older");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = "T1 the bridge starts\nT2 removed C:\\Users\\Jane\\Private.pgn.oschess-tmp\nT3 ready: 3/4\n";
+        let cleaned = "T1 the bridge starts\nT2 removed <path>\nT3 ready: 3/4\n";
+        for name in [FILE_NAME, OLD_FILE_NAME] {
+            std::fs::write(dir.join(name), old).unwrap();
+        }
+        let file = Mutex::new(Some(open_file(&dir).unwrap()));
+        append(&file, "T4 a new line\n");
+        assert_eq!(std::fs::read_to_string(dir.join(FILE_NAME)).unwrap(), format!("{cleaned}T4 a new line\n"));
+        assert_eq!(std::fs::read_to_string(dir.join(OLD_FILE_NAME)).unwrap(), cleaned);
+        drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
