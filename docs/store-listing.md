@@ -31,25 +31,27 @@ Store's copy, which updates itself through the Store (#153).
 >
 > • Бази ChessBase з вашого диска відкриваються в бібліотеці oschess: пошук
 > партій, перегляд і аналіз. Бази ChessBase міст лише читає; файл PGN
-> змінюється, лише коли ви зберігаєте в нього партію в oschess.
+> змінюється, лише коли oschess або інша програма на цьому комп’ютері, яка має
+> код підключення, додає, замінює чи видаляє в ньому партію.
 > • Рушій для аналізу: міст знаходить рушії ChessBase і Fritz або однією
 > кнопкою встановлює офіційну збірку Stockfish з GitHub. Аналітична дошка
 > oschess рахує на вашому процесорі.
 > • Міст працює у фоні, знак біля годинника, і за бажанням стартує разом з
 > Windows.
 >
-> Міст відповідає лише браузеру, який ви з ним з’єднали, і лише на адресі
-> цього комп’ютера. В інтернет він звертається лише в чотирьох випадках. Через
-> хвилину після запуску й далі кожні шість годин він питає Microsoft Store,
-> чи вийшла нова версія, і оновлюється через Store; «Оновлювати автоматично»
-> в налаштуваннях вимикає ці перевірки. Коли ви просите встановити
-> Stockfish, міст завантажує його офіційну збірку з GitHub. А Stockfish, який
-> він установив, міст тримає свіжим: у ті самі години питає GitHub, чи вийшов
-> новий Stockfish, і встановлює його через тиждень після виходу; «Оновлювати
-> Stockfish автоматично» в налаштуваннях вимикає це. А коли міст дає збій,
-> він надсилає в oschess технічний звіт: що зламалося, версії мосту, Windows
-> і WebView2 та кінець свого журналу, без назв баз, партій, шляхів до файлів
-> і коду підключення; «Надсилати звіти про збої» в налаштуваннях вимикає це.
+> Міст відповідає лише на адресі цього комп’ютера і лише браузеру, який ви з ним
+> з’єднали, або іншій програмі, яка має код підключення. В інтернет він
+> звертається лише в чотирьох випадках. Через хвилину після запуску й далі кожні
+> шість годин він питає Microsoft Store, чи вийшла нова версія, і оновлюється
+> через Store; «Оновлювати автоматично» в налаштуваннях вимикає ці перевірки.
+> Коли ви просите встановити Stockfish, міст завантажує його офіційну збірку з
+> GitHub. А Stockfish, який він установив, міст тримає свіжим: у ті самі години
+> питає GitHub, чи вийшов новий Stockfish, і встановлює його через тиждень після
+> виходу; «Оновлювати Stockfish автоматично» в налаштуваннях вимикає це. А коли
+> міст дає збій, він надсилає в oschess технічний звіт: що зламалося, версії
+> мосту, Windows і WebView2 та кінець свого журналу, без назв баз, партій,
+> шляхів до файлів і коду підключення; «Надсилати звіти про збої» в
+> налаштуваннях вимикає це.
 >
 > Відкритий код, ліцензія AGPL-3.0: https://github.com/asavis/oschess-cb-bridge
 
@@ -75,25 +77,26 @@ Store's copy, which updates itself through the Store (#153).
 >
 > • ChessBase databases on your disk open in the oschess Library: search,
 > browse and analyse games. The bridge only reads ChessBase databases; a PGN
-> file changes only when you save a game into it in oschess.
+> file changes only when oschess, or another program on this computer that has
+> the pairing code, adds, replaces or deletes a game in it.
 > • An engine for analysis: the bridge finds the engines of ChessBase and
 > Fritz, or installs the official Stockfish build from GitHub with one button.
 > The oschess analysis board calculates on your own processor.
 > • The bridge runs in the background, as a mark next to the clock, and can
 > start with Windows.
 >
-> The bridge answers only the browser you paired it with, and only on this
-> computer's own address. It goes online in four cases only. A minute after
-> it starts, and every six hours after that, it asks the Microsoft Store
-> whether a new version is out, and updates through the Store; «Update
-> automatically» in the settings turns these checks off. When you ask it to
-> install Stockfish, it downloads the official build from GitHub. And it keeps
-> the Stockfish it installed up to date: at the same times it asks GitHub
-> whether a new Stockfish is out, and installs it once it is a week old;
-> «Update Stockfish automatically» in the settings turns this off. And when
-> the bridge fails, it sends oschess a technical report: what failed, the
-> versions of the bridge, Windows and WebView2 and the end of its log, with
-> no database names, games, file paths or pairing code; «Send failure
+> The bridge answers only on this computer's own address, and only the browser
+> you paired it with or another program that has the pairing code. It goes
+> online in four cases only. A minute after it starts, and every six hours after
+> that, it asks the Microsoft Store whether a new version is out, and updates
+> through the Store; «Update automatically» in the settings turns these checks
+> off. When you ask it to install Stockfish, it downloads the official build
+> from GitHub. And it keeps the Stockfish it installed up to date: at the same
+> times it asks GitHub whether a new Stockfish is out, and installs it once it
+> is a week old; «Update Stockfish automatically» in the settings turns this
+> off. And when the bridge fails, it sends oschess a technical report: what
+> failed, the versions of the bridge, Windows and WebView2 and the end of its
+> log, with no database names, games, file paths or pairing code; «Send failure
 > reports» in the settings turns this off.
 >
 > Open source under the AGPL-3.0 licence: https://github.com/asavis/oschess-cb-bridge
