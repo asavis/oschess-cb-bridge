@@ -58,9 +58,8 @@ pub struct Line {
     /// key and its home pawns.
     here: u64,
     home: u16,
-    /// The structure of the position visited last, or of the one the walk is
-    /// at, followed through the words, and whether it may have changed since
-    /// it was hashed last.
+    /// The structure of that position, followed through the words played, and
+    /// whether it may have changed since it was hashed last.
     structure: Tracker,
     changed: bool,
 }

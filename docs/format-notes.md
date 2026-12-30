@@ -1031,14 +1031,15 @@ Mega Database, a 2CBH database, has none.
   stream does. A file takes 64 bytes a record, 4 a block and 64 more.
 - **Ruling games out.** A game may match only when, for some form of the
   fragment, each piece of Look-for (but a king) stood on its square in the
-  line's pawns, minor pieces or major pieces, and when an Or names pieces,
-  one of them did (a king always may), and each material range meets the
-  least and the most of its kind. Points and Exclude rule nothing out. The
-  rest are replayed from the move stream, unchecked, until the first
-  stretch that holds the filter; a replay stops early once the line has
-  fewer men or pawns of a side than every form and the material need, or
-  lacks a pawn on its home rank that every form looks for, as a line only
-  ever loses those.
+  line's pawns, minor pieces or major pieces, and when an Or names pieces, one
+  of them did (a king always may), and each material range meets the least and
+  the most of its kind. Points and Exclude rule nothing out. The rest are
+  replayed from the move stream, unchecked, until the first stretch that holds
+  the filter: on a board when it names a square, else by the words alone,
+  which say what each move takes and what a pawn becomes; a replay stops early
+  once the line has fewer men or pawns of a side than every form and the
+  material need, or lacks a pawn on its home rank that every form looks for,
+  as a line only ever loses those.
 
 # The classic format (`.cbh`)
 

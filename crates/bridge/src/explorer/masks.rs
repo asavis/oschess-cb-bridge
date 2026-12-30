@@ -170,15 +170,22 @@ impl Row {
             Some(board) => from(board),
             None => *STANDARD.get_or_init(|| from(standard())),
         };
-        let marks = marks();
+        let marks = Marks::new();
         // The masks by a mark's number of them, the last two for the kings'.
         let mut seen = [0; 8];
         words.try_for_each(|word| {
-            let mark = marks.get(usize::from(word)).filter(|m| m.0 & Mark::NAMED != 0);
-            let mark = *mark.ok_or(Bad::Corrupt("stream word"))?;
+            let mark = marks.of(word)?;
             seen[mark.mask()] |= mark.square();
-            if mark.0 & Mark::COUNTS != 0 {
-                mark.count(&mut row, &mut now);
+            if mark.counts() {
+                let (us, taken, becomes) = mark.count(&mut now);
+                if let Some(k) = taken {
+                    row.least[1 - us][k] = row.least[1 - us][k].min(now[1 - us][k]);
+                }
+                if let Some(k) = becomes {
+                    let pawn = Piece::Pawn.index();
+                    row.least[us][pawn] = row.least[us][pawn].min(now[us][pawn]);
+                    row.most[us][k] = row.most[us][k].max(now[us][k].min(MOST));
+                }
             }
             Ok(())
         })?;
@@ -192,9 +199,9 @@ impl Row {
 }
 
 /// How many of each counted kind ([`Piece::index`]) each side has.
-type Counts = [[u8; COUNTED]; 2];
+pub(super) type Counts = [[u8; COUNTED]; 2];
 
-fn counts(board: &Board) -> Counts {
+pub(super) fn counts(board: &Board) -> Counts {
     Color::ALL.map(|color| {
         let mut of = [0; COUNTED];
         for (k, n) in of.iter_mut().enumerate() {
@@ -212,12 +219,26 @@ fn counts(board: &Board) -> Counts {
 /// (14-16, with [`Mark::BECOMES`]). A word that names no move of standard
 /// chess has none, 0.
 #[derive(Clone, Copy, Default)]
-struct Mark(u32);
+pub(super) struct Mark(u32);
 
-/// The mark of each word below the Chess960 castlings.
-fn marks() -> &'static [Mark] {
-    static MARKS: OnceLock<Vec<Mark>> = OnceLock::new();
-    MARKS.get_or_init(|| (0..FIRST_CASTLE_960).map(|word| Mark::of(word).unwrap_or_default()).collect())
+/// The marks of the move words.
+#[derive(Clone, Copy)]
+pub(super) struct Marks(&'static [Mark]);
+
+impl Marks {
+    pub fn new() -> Marks {
+        static MARKS: OnceLock<Vec<Mark>> = OnceLock::new();
+        let made = || (0..FIRST_CASTLE_960).map(|word| Mark::of(word).unwrap_or_default()).collect();
+        Marks(MARKS.get_or_init(made))
+    }
+
+    /// The mark of `word`; `Corrupt` when it names no move of standard chess,
+    /// which no stream holds.
+    #[inline]
+    pub fn of(self, word: u16) -> Result<Mark, Bad> {
+        let mark = self.0.get(usize::from(word)).filter(|m| m.0 & Mark::NAMED != 0);
+        mark.copied().ok_or(Bad::Corrupt("stream word"))
+    }
 }
 
 impl Mark {
@@ -263,24 +284,29 @@ impl Mark {
         1 << (self.0 & 63)
     }
 
-    /// Changes the counts `now` as the word does, and the row's least and most
-    /// with them. The words were checked when the stream was written, so a man
-    /// taken was there; damage must not make a count wrap.
-    fn count(self, row: &mut Row, now: &mut Counts) {
+    /// Whether the word changes a side's counts: it captures or promotes.
+    #[inline]
+    pub(super) fn counts(self) -> bool {
+        self.0 & Mark::COUNTS != 0
+    }
+
+    /// Changes the counts `now` as the word does; the side that moves, the
+    /// kind it takes of the other's, and the kind a pawn of its own becomes.
+    /// The words were checked when the stream was written, so a man taken was
+    /// there; damage must not make a count wrap.
+    #[inline]
+    pub(super) fn count(self, now: &mut Counts) -> (usize, Option<usize>, Option<usize>) {
         let us = self.mask() & 1;
-        let mut lose = |c: usize, k: usize| {
-            now[c][k] = now[c][k].saturating_sub(1);
-            row.least[c][k] = row.least[c][k].min(now[c][k]);
-        };
-        if self.0 & Mark::TAKES != 0 {
-            lose(1 - us, (self.0 >> 10 & 7) as usize % COUNTED);
+        let kind = |flag: u32, at: u32| (self.0 & flag != 0).then_some((self.0 >> at & 7) as usize % COUNTED);
+        let (taken, becomes) = (kind(Mark::TAKES, 10), kind(Mark::BECOMES, 14));
+        if let Some(k) = taken {
+            now[1 - us][k] = now[1 - us][k].saturating_sub(1);
         }
-        if self.0 & Mark::BECOMES != 0 {
-            lose(us, Piece::Pawn.index());
-            let k = (self.0 >> 14 & 7) as usize % COUNTED;
+        if let Some(k) = becomes {
+            now[us][Piece::Pawn.index()] = now[us][Piece::Pawn.index()].saturating_sub(1);
             now[us][k] = now[us][k].saturating_add(1);
-            row.most[us][k] = row.most[us][k].max(now[us][k].min(MOST));
         }
+        (us, taken, becomes)
     }
 }
 
@@ -455,6 +481,7 @@ pub fn build(stream: &Stream, path: &Path, progress: &Progress, cancel: &Cancel)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::RandomGames;
 
     #[test]
     fn a_row_reads_back_as_written() {
@@ -487,27 +514,15 @@ mod tests {
             Some("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1"),
             Some("8/k5P1/8/8/8/8/NNNNNNN1/KNNNNNNN w - - 0 1"),
         ];
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % n as u64) as usize
-        };
         // Plies, captures by the kind taken, en passant, castling to each
         // side, and promotions by the kind a pawn becomes.
         let (mut plies, mut taken, mut en_passant, mut castled, mut became) = (0, [0; 5], 0, [0; 2], [0; 5]);
+        let mut games = RandomGames::new();
         for fen in starts {
             let start = fen.map_or_else(Board::startpos, |f| Board::from_fen(f).unwrap());
             for _ in 0..120 {
-                let (mut board, mut words, mut seen) = (start.clone(), Vec::new(), Row::of(&start));
-                for _ in 0..160 {
-                    let moves = board.legal_moves();
-                    if moves.is_empty() {
-                        break;
-                    }
-                    let mv = moves[next(moves.len())];
-                    let word = replay::word_of(&board, mv).unwrap();
+                let (mut words, mut seen) = (Vec::new(), Row::of(&start));
+                for (mut board, mv, word) in games.game(&start, 160) {
                     match movetable::decode(word).unwrap() {
                         MoveWord::Castle { side, .. } => {
                             castled[usize::from(side == movetable::CastleSide::Long)] += 1;
@@ -523,7 +538,7 @@ mod tests {
                         }
                         word => panic!("{word:?}"),
                     }
-                    board.play_checked(mv).unwrap();
+                    board.play_unchecked(mv);
                     words.push(word);
                     plies += 1;
                     let now = Row::of(&board);

@@ -6,11 +6,13 @@
 //! [`Filter`] reads the parameters and tells whether a position holds. A game
 //! matches when its main line holds the filter for `length` consecutive plies
 //! whose move numbers lie from `first` to `last`; [`Filter::first_match`]
-//! replays a line from the move stream to the first such stretch. [`Games`]
-//! lists every game that has one: the masks of the games rule most of them out
-//! first ([`super::masks`]), and the rest are replayed.
+//! replays a line from the move stream to the first such stretch, on a board
+//! or, for material alone, by its move words. [`Games`] lists every game that
+//! has one: the masks of the games rule most of them out first
+//! ([`super::masks`]), and the rest are replayed.
 
 use std::hash::{Hash, Hasher};
+use std::ops::ControlFlow::{self, Break, Continue};
 
 use chesscore::{Bitboard, Board, Color, Piece, Replayer, Square};
 
@@ -21,7 +23,7 @@ use crate::search::{Members, Position, SearchError};
 
 use super::Loaded;
 use super::file::Bad;
-use super::masks::{self, Masks, Row};
+use super::masks::{self, Counts, Marks, Masks, Row};
 use super::stream::{moves, standard};
 
 /// Pieces a board may list.
@@ -428,16 +430,21 @@ impl Filter {
     /// from `start` (the standard start for `None`) whose move words are
     /// `words` holds the filter, each at a move number from `first` to
     /// `last`; `None` when it has none. The words were checked when the
-    /// stream was written, so they are played unchecked.
+    /// stream was written, so they are played unchecked, and a filter that
+    /// names no square is found from them without a board.
     pub fn first_match(&self, start: Option<Board>, words: impl Iterator<Item = u16>) -> Result<Option<u32>, Bad> {
+        match self.squares {
+            0 => self.first_material(start, words),
+            _ => self.first_fragment(start, words),
+        }
+    }
+
+    /// [`Filter::first_match`] of a filter with a fragment, on a board.
+    fn first_fragment(&self, start: Option<Board>, mut words: impl Iterator<Item = u16>) -> Result<Option<u32>, Bad> {
         let board = start.unwrap_or_else(|| standard().clone());
-        let black_first = u32::from(board.side_to_move() == Color::Black);
-        let fullmove = u32::from(board.fullmove_number().max(1));
-        let (first, last, length) = (u32::from(self.first), u32::from(self.last), u32::from(self.length));
+        let mut stretch = Stretch::new(self, &board);
         let mut r = Replayer::new(board);
-        let (moves, mut words) = (moves(), words);
-        let mut stretch: Option<u32> = None;
-        let mut ply = 0u32;
+        let moves = moves();
         // What the position holds, found again only after a move that can
         // change it: the fragment when the move changes one of its squares,
         // the material when it captures or promotes, and the reach when it
@@ -445,26 +452,13 @@ impl Filter {
         let (mut fragment, mut material) = (self.fragment_holds(&r), self.material_holds(&r));
         let mut reachable = !self.out_of_reach(&r);
         loop {
-            let number = fullmove + (ply + black_first) / 2;
-            if number > last {
-                return Ok(None);
-            }
-            if number >= first && fragment && material {
-                let from = *stretch.get_or_insert(ply);
-                if ply - from + 1 >= length {
-                    return Ok(Some(from));
-                }
-            } else {
-                stretch = None;
-                if !reachable {
-                    return Ok(None);
-                }
+            if let Break(found) = stretch.next(fragment && material, reachable) {
+                return Ok(found);
             }
             let Some(word) = words.next() else { return Ok(None) };
             let mv = moves.get(usize::from(word)).copied().flatten().ok_or(Bad::Corrupt("stream word"))?;
             let (before, pawns) = (occupied(&r), r.pieces(Piece::Pawn));
             r.play(mv);
-            ply += 1;
             // Castling and en passant change squares beside the move's own.
             let after = occupied(&r);
             let changed = (before ^ after) | mv.from.bit() | mv.to.bit();
@@ -479,6 +473,46 @@ impl Filter {
                 reachable = !self.out_of_reach(&r);
             }
         }
+    }
+
+    /// [`Filter::first_match`] of a filter of material alone: the men are
+    /// counted through the words ([`masks::Marks`]), and only one that
+    /// captures or promotes changes what holds.
+    fn first_material(&self, start: Option<Board>, mut words: impl Iterator<Item = u16>) -> Result<Option<u32>, Bad> {
+        let board = start.as_ref().unwrap_or_else(|| standard());
+        let mut stretch = Stretch::new(self, board);
+        let mut now = masks::counts(board);
+        let marks = Marks::new();
+        let (mut holds, mut reachable) = (self.counts_hold(&now), self.counts_reach(&now));
+        loop {
+            if let Break(found) = stretch.next(holds, reachable) {
+                return Ok(found);
+            }
+            let Some(word) = words.next() else { return Ok(None) };
+            let mark = marks.of(word)?;
+            if mark.counts() {
+                mark.count(&mut now);
+                (holds, reachable) = (self.counts_hold(&now), self.counts_reach(&now));
+            }
+        }
+    }
+
+    /// Whether the material holds with the men counted `now`.
+    fn counts_hold(&self, now: &Counts) -> bool {
+        let mut ranges = self.material.iter().zip(now).flat_map(|(ranges, now)| ranges.iter().zip(now));
+        ranges.all(|(range, n)| range.is_none_or(|(low, high)| (low..=high).contains(n)))
+    }
+
+    /// Whether a later position can still hold the material, as
+    /// [`Filter::out_of_reach`] says of a board: a side never gains men or
+    /// pawns.
+    fn counts_reach(&self, now: &Counts) -> bool {
+        let pawn = Piece::Pawn.index();
+        self.material.iter().zip(now).all(|(ranges, now)| {
+            let least = |range: Option<(u8, u8)>| range.map_or(0, |(low, _)| u32::from(low));
+            let needs: u32 = ranges.iter().map(|&range| least(range)).sum();
+            now.iter().map(|&n| u32::from(n)).sum::<u32>() >= needs && u32::from(now[pawn]) >= least(ranges[pawn])
+        })
     }
 
     /// Whether a game whose mask is `row` may hold the filter: its men stood
@@ -510,6 +544,58 @@ impl Filter {
             return Ok(None);
         }
         self.first_match(record.start()?, record.words())
+    }
+}
+
+/// The stretch of plies in a row at which a line holds a filter, as a walk of
+/// the line finds it.
+struct Stretch {
+    /// The plies whose move numbers lie from `first` to `last`.
+    first: u32,
+    last: Option<u32>,
+    length: u32,
+    ply: u32,
+    from: Option<u32>,
+}
+
+impl Stretch {
+    /// The stretch `filter` asks for, of a line from `start`.
+    fn new(filter: &Filter, start: &Board) -> Stretch {
+        let black_first = u32::from(start.side_to_move() == Color::Black);
+        let fullmove = u32::from(start.fullmove_number().max(1));
+        // White's ply of move `n`, counted from the start.
+        let of = |n: u32| n.checked_sub(fullmove).map(|n| 2 * n);
+        Stretch {
+            first: of(u32::from(filter.first)).map_or(0, |ply| ply.saturating_sub(black_first)),
+            last: of(u32::from(filter.last)).map(|ply| ply + 1 - black_first),
+            length: u32::from(filter.length),
+            ply: 0,
+            from: None,
+        }
+    }
+
+    /// Takes the line's next position, whether it `holds` the filter, and
+    /// whether it or a later one can: `Break` with the ply the stretch starts
+    /// at once it is long enough, or with none once no stretch can be.
+    #[inline]
+    fn next(&mut self, holds: bool, reachable: bool) -> ControlFlow<Option<u32>> {
+        let ply = self.ply;
+        if self.last.is_none_or(|last| ply > last) {
+            return Break(None);
+        }
+        if holds && ply >= self.first {
+            let from = *self.from.get_or_insert(ply);
+            if ply - from + 1 >= self.length {
+                return Break(Some(from));
+            }
+        } else {
+            self.from = None;
+            if !reachable {
+                return Break(None);
+            }
+        }
+        self.ply += 1;
+        Continue(())
     }
 }
 
@@ -562,6 +648,7 @@ impl Position for Games<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::RandomGames;
     use std::collections::HashMap;
 
     fn filter(params: &[(&str, &str)]) -> Result<Option<Filter>, Refusal> {
@@ -707,12 +794,12 @@ mod tests {
     /// The move stream's words of the line `ucis` from the standard start.
     fn words_of(ucis: &[&str]) -> Vec<u16> {
         let mut board = Board::startpos();
-        let table = moves();
         ucis.iter()
             .map(|&uci| {
                 let mv = board.legal_moves().into_iter().find(|&m| crate::explorer::uci(&board, m) == uci).unwrap();
+                let word = cbformat::replay::word_of(&board, mv).unwrap();
                 board.play_checked(mv).unwrap();
-                table.iter().position(|m| *m == Some(mv)).unwrap() as u16
+                word
             })
             .collect()
     }
@@ -752,6 +839,72 @@ mod tests {
         // Its mirror a↔h, pawns on d2 and f7, keeps it in reach.
         let mirrored = filter(&[("look", "Pe2,pc7"), ("mirror", "horizontal")]).unwrap().unwrap();
         assert!(!mirrored.out_of_reach(&after(&["e2e4"])));
+    }
+
+    /// A filter of material alone finds, through the words and on a board,
+    /// the ply that looking at every position finds, over random games from
+    /// the standard start and from set-up ones, one of which starts at a later
+    /// move with black to play: of any ranges, in any window and for a stretch
+    /// of any length.
+    #[test]
+    fn material_alone_is_found_through_the_words() {
+        let starts = [
+            None,
+            Some("r3k2r/pppq1ppp/2n1bn2/3pp3/1b1PP3/2N1BN2/PPPQ1PPP/R3K2R w KQkq - 0 1"),
+            Some("r3k2r/1P4P1/8/8/8/8/1p4p1/R3K2R b KQkq - 0 30"),
+        ];
+        let mut games = RandomGames::new();
+        let (mut found, mut none, mut later) = (0, 0, 0);
+        for fen in starts {
+            let start = fen.map(|f| Board::from_fen(f).unwrap());
+            for _ in 0..150 {
+                let game = games.game(start.as_ref().unwrap_or(standard()), 160);
+                let words = || game.iter().map(|g| g.2);
+                let mut positions: Vec<Board> = game.iter().map(|g| g.0.clone()).collect();
+                if let Some((board, mv, _)) = game.last() {
+                    let mut end = board.clone();
+                    end.play_unchecked(*mv);
+                    positions.push(end);
+                }
+                for _ in 0..12 {
+                    // Ranges about the material of one of its positions, some
+                    // kinds left out, so that games match and miss.
+                    let board = &positions[games.below(positions.len())];
+                    let mut text = Vec::new();
+                    for (color, letters) in [(Color::White, "PNBRQ"), (Color::Black, "pnbrq")] {
+                        for (k, letter) in letters.chars().enumerate() {
+                            if games.below(4) == 0 {
+                                continue;
+                            }
+                            let n = board.colored(Piece::from_index(k).unwrap(), color).count_ones() as usize;
+                            text.push(format!("{letter}{}..{}", n.saturating_sub(games.below(2)), n + games.below(2)));
+                        }
+                    }
+                    let first = 1 + games.below(40);
+                    let window = [first, first + games.below(60), 1 + games.below(6)].map(|n| n.to_string());
+                    let f = filter(&[
+                        ("material", &text.join(",")),
+                        ("first", &window[0]),
+                        ("last", &window[1]),
+                        ("length", &window[2]),
+                    ]);
+                    let f = f.unwrap().unwrap();
+                    let holds = |board: &Board| {
+                        (f.first..=f.last).contains(&board.fullmove_number()) && f.holds(&Replayer::new(board.clone()))
+                    };
+                    let expected = positions.windows(f.length.into()).position(|w| w.iter().all(holds));
+                    let expected = expected.map(|ply| ply as u32);
+                    assert_eq!(f.first_match(start.clone(), words()).unwrap(), expected, "{text:?} {window:?}");
+                    assert_eq!(f.first_fragment(start.clone(), words()).unwrap(), expected, "{text:?} {window:?}");
+                    match expected {
+                        None => none += 1,
+                        Some(0) => found += 1,
+                        Some(_) => later += 1,
+                    }
+                }
+            }
+        }
+        assert!(found > 50 && none > 500 && later > 500, "{found} {none} {later}");
     }
 
     #[test]
