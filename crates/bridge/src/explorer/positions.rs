@@ -73,8 +73,12 @@ impl Position for Games<'_> {
         games(self.loaded, self.board, cancel)
     }
 
-    fn scans(&self) -> Result<Option<usize>, SearchError> {
-        Ok(scans(self.loaded, self.board)?.then(|| replay_room(self.loaded, self.board)))
+    fn scans(&self) -> Result<bool, SearchError> {
+        scans(self.loaded, self.board)
+    }
+
+    fn room(&self) -> usize {
+        replay_room(self.loaded, self.board)
     }
 
     fn among(&self, selected: &Members, cancel: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {

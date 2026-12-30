@@ -154,8 +154,8 @@ impl Position for Found<'_> {
         self.games.iter().map(|&n| u64::from(n)).sum()
     }
 
-    fn scans(&self) -> Result<Option<usize>, SearchError> {
-        Ok(self.scans.then_some(0))
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(self.scans)
     }
 
     fn games(&self, _: &Cancel) -> Result<Members, SearchError> {

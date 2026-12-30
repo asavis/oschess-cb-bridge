@@ -481,9 +481,10 @@ fn selected<S: Store>(
 /// of records that hold them.
 ///
 /// All of it only saves time: where the budget has no room for it beside what
-/// searches retained, the position's games are found first and the names are
-/// read then, as they are where the heads file is missing. A wait for a worker
-/// that none came free for is not made again.
+/// searches retained, a set in use included, which cannot give way, the
+/// position's games are found first and the names are read then, as they are
+/// where the heads file is missing. A wait for a worker that none came free
+/// for is not made again.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -491,7 +492,10 @@ fn games_among<S: Store>(
     (query, key): (&Query, &str),
     position: &dyn Position,
 ) -> Result<(Members, u64), SearchError> {
-    if let Some(set) = idx.set(key)
+    // The replay, and beside it the set of what it finds and the answer.
+    let replay = position.room();
+    if room_for(db, 2, replay)
+        && let Some(set) = idx.set(key)
         && let Some(done) = unless_busy(games_in(&set, position, ctl.cancel))?
     {
         return Ok(done);
@@ -500,10 +504,10 @@ fn games_among<S: Store>(
         let games = members.count();
         Ok((narrowed(db, ctl, matcher, members, games)?, games))
     };
-    if let Some(room) = position.scans()? {
+    if position.scans()? {
         let quick = query.terms.iter().all(|term| term.values.len() == 1);
-        // The set of the search, the position's and the answer.
-        let fits = || room_for(db, 3, room);
+        // The set of the search too, and the pass that makes it.
+        let fits = || room_for(db, 3, pass_buffers() + replay);
         if quick && ctl.heads.is_some_and(heads::Heads::usable) && fits() {
             let done = with_matcher(db, idx, ctl, query, |matcher| match () {
                 () if !fits() => Ok(None),
@@ -549,14 +553,17 @@ fn set_bytes<S: Store>(db: &S) -> usize {
     Members::bytes(db.record_count() as usize + 1)
 }
 
+/// The bytes of the buffers of a pass over the database's records, at most.
+fn pass_buffers() -> usize {
+    workers::most(workers::threads(), BATCH_BYTES) * BATCH_BYTES
+}
+
 /// Whether the budget holds `sets` sets of the database's records and `more`
-/// bytes beside a pass's buffers without evicting what searches retained, a
-/// sort order above all: to build one again takes longer than a set saves, and
-/// more room. It counts what is held as it is asked, so what else the pass
-/// needs is held by then.
+/// bytes without evicting what searches retained, a sort order above all: to
+/// build one again takes longer than a set saves, and more room. It counts
+/// what is held as it is asked, so what else the work needs is held by then.
 fn room_for<S: Store>(db: &S, sets: usize, more: usize) -> bool {
-    let buffers = workers::most(workers::threads(), BATCH_BYTES) * BATCH_BYTES;
-    Hold::reserve_quietly(sets * set_bytes(db) + buffers + more).is_ok()
+    Hold::reserve_quietly(sets * set_bytes(db) + more).is_ok()
 }
 
 /// Whether the search of `matcher` seems to select at most one record in 32,
@@ -896,7 +903,7 @@ fn search<S: Store>(
 ) -> Result<Held<Vec<u32>>, SearchError> {
     let found = Mutex::new(Hold::default());
     let (set, parts) = with_matcher(db, idx, ctl, query, |matcher| {
-        if sort.key != SortKey::Number && room_for(db, 1, 0) {
+        if sort.key != SortKey::Number && room_for(db, 1, pass_buffers()) {
             return Ok((Some(marked(db, ctl, matcher, None)?), Vec::new()));
         }
         let list = |_| Ok((Vec::new(), Allowance::new(&found)));

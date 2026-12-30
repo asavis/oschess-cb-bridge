@@ -318,6 +318,27 @@ fn a_kept_set_takes_no_room_from_a_position() {
             }
         }
     }
+    // The room that a position says finding its games takes, all of them or
+    // those of a search, is enough for either.
+    let set = Members::bytes(GAMES as usize + 1);
+    for fen in [
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        "rnbqkb1r/pppppppp/5n2/8/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 0 1",
+    ] {
+        evict_all();
+        drop(search::select(&db, &idx, None, None, date).unwrap());
+        let kept = search::matching(&db, &idx, Q).unwrap().unwrap();
+        let board = Board::from_fen(fen).unwrap();
+        let position = Games { loaded: &loaded, board: &board };
+        let taken = Hold::reserve_quietly(budget() - held() - position.room() - set).unwrap();
+        let before = idx.scanned();
+        position.among(&kept, &Cancel::never()).unwrap();
+        position.games(&Cancel::never()).unwrap();
+        drop(search::select(&db, &idx, None, None, date).unwrap());
+        assert_eq!(idx.scanned(), before, "{fen}: the order stays");
+        drop(taken);
+    }
+
     // An order is not given up for a deep block that has no room.
     evict_all();
     drop(search::select(&db, &idx, None, None, date).unwrap());

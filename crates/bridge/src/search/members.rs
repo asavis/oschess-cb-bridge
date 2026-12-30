@@ -207,11 +207,16 @@ pub trait Position {
     /// shared workers; `Superseded` once `cancel` is.
     fn games(&self, cancel: &Cancel) -> Result<Members, SearchError>;
 
-    /// The bytes that finding the position's games holds in the budget at
-    /// most, besides their set, where it scans every game of the database,
-    /// which [`Position::among`] may save; `None` where it does not.
-    fn scans(&self) -> Result<Option<usize>, SearchError> {
-        Ok(None)
+    /// Whether finding the position's games scans every game of the database,
+    /// which [`Position::among`] may save.
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(false)
+    }
+
+    /// The bytes that finding the position's games, all of them or those
+    /// among a set, holds in the budget at most, besides the set it finds.
+    fn room(&self) -> usize {
+        0
     }
 
     /// The position's games among `selected`, and how many it has in all,

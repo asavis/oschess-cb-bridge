@@ -326,8 +326,8 @@ fn counts_every_game(loaded: &Loaded) {
     let all = u64::from(OTHERS + CROWDED);
     assert_eq!((loaded.games(), loaded.lookup(start.hash()).unwrap().unwrap().counts.games), (all, all));
     let (games, memory) = loaded.base.deep_games(structure(&start), true).unwrap();
-    let room = Games { loaded, board: &start }.scans().unwrap();
-    assert!(memory.bytes() > games.len() && room > Some(memory.bytes()), "{room:?} for {}", memory.bytes());
+    let room = Games { loaded, board: &start }.room();
+    assert!(memory.bytes() > games.len() && room > memory.bytes(), "{room} for {}", memory.bytes());
     let crowded: Vec<u32> = games.into_iter().filter(|&g| g > OTHERS).collect();
     assert!(crowded.iter().copied().eq(OTHERS + 1..=OTHERS + CROWDED), "{} crowded games found", crowded.len());
 }
