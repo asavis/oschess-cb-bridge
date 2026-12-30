@@ -687,17 +687,20 @@ ever. The explorer keeps a set for each of the latest searches. A list makes
 one only for a `q` with a single value in each term that selects few games, one
 player's for example, and only in a position that more than twelve games reach
 within its first 20 plies. A sample of 256 records tells whether they are few.
-It is read once from the copy of the headers that the bridge keeps for a
-database of 65,536 records or more: without that copy a list makes no set.
+It is kept with the copy of the headers that the bridge makes for a database of
+65,536 records or more: without that copy, or without room in the search memory
+beside what is kept, a list makes no set.
 
 While the set holds at most one record in 32, the first 20 plies are not
 replayed for every game that can reach such a position: only the selected games
 are, from their start until they reach it. The games that may first reach it
 beyond ply 20 are still replayed, for `position.games`.
 
-Without a set, the position's games are found as they are without `q`, and `q`
-is evaluated by a pass that reads only the blocks of 16,384 headers that hold
-some of them.
+Without a set, the position's games are found as they are without `q`, and
+tested against it by a pass that reads only the blocks of 16,384 headers that
+hold some of them. What `q` itself needs, such as the names it is matched
+against, is read before that, once: for the events of a classic database that
+takes a pass over all of its headers.
 
 On 4,000,000 generated games, a first window of a player's games in a position
 took 0.3-2.4 ms with the set kept, and 3.4-13 ms before.

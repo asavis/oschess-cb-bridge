@@ -16,17 +16,22 @@ pub struct Members {
 }
 
 impl Members {
+    /// The bytes that a set of the numbers `0..len` holds in the budget.
+    pub fn bytes(len: usize) -> usize {
+        len.div_ceil(64) * 8
+    }
+
     /// The empty set of the numbers `0..len`, its bits held in the budget
     /// before they are allocated.
     pub fn new(len: usize) -> Result<Members, Refused> {
-        Members::with(len, Hold::reserve(len.div_ceil(64) * 8)?)
+        Members::with(len, Hold::reserve(Members::bytes(len))?)
     }
 
     /// The empty set of the numbers `0..len`, as [`Members::new`] makes it,
     /// but held without evicting what searches retained, as work that is
     /// kept for later is.
     pub fn new_quietly(len: usize) -> Result<Members, Refused> {
-        Members::with(len, Hold::reserve_quietly(len.div_ceil(64) * 8)?)
+        Members::with(len, Hold::reserve_quietly(Members::bytes(len))?)
     }
 
     fn with(len: usize, hold: Hold) -> Result<Members, Refused> {
@@ -80,11 +85,15 @@ impl Members {
         }
     }
 
-    /// Whether the set holds any of `numbers`, or a number in the word of one
-    /// of them.
-    pub fn any_near(&self, numbers: RangeInclusive<u32>) -> bool {
-        let words = *numbers.start() as usize / 64..*numbers.end() as usize / 64 + 1;
-        self.count_in(words) != 0
+    /// Whether the set holds any of `numbers`.
+    pub fn any_in(&self, numbers: RangeInclusive<u32>) -> bool {
+        let (first, last) = (*numbers.start() as usize, *numbers.end() as usize);
+        let end = self.words.len().min(last / 64 + 1);
+        (first / 64..end).any(|word| {
+            let from = if word == first / 64 { !0 << (first % 64) } else { !0 };
+            let to = if word == last / 64 { !0 >> (63 - last % 64) } else { !0 };
+            self.word(word) & from & to != 0
+        })
     }
 
     /// The bits of word `word` whose numbers are below the bound.
@@ -267,8 +276,9 @@ mod tests {
             [5, 6, 64, 199, 500].iter().for_each(|&n| removing.mark(n));
         }
         assert_eq!(added.iter().collect::<Vec<_>>(), [1, 7, 63, 70], "6 was not there, 500 is past every word");
-        let near = |numbers| added.any_near(numbers);
-        assert!(near(0..=0) && near(8..=20) && near(127..=199), "a word of theirs holds some");
-        assert!(!near(128..=199) && !near(200..=u32::MAX) && !near(u32::MAX..=u32::MAX));
+        let any = |numbers| added.any_in(numbers);
+        assert!(any(1..=1) && any(0..=199) && any(63..=64) && any(64..=70) && any(70..=u32::MAX));
+        assert!(!any(0..=0) && !any(2..=6) && !any(8..=62) && !any(64..=69) && !any(71..=199), "beside them");
+        assert!(!any(200..=300) && !any(u32::MAX..=u32::MAX), "past every word");
     }
 }

@@ -474,7 +474,7 @@ fn selected<S: Store>(
 /// of records that hold them.
 ///
 /// A set only saves time: where the budget has no room for one beside the
-/// position's games, the search goes on without.
+/// position's games and what searches retained, the search goes on without.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -497,7 +497,7 @@ fn games_among<S: Store>(
     };
     let quick = query.terms.iter().all(|term| term.values.len() == 1);
     with_matcher(db, idx, ctl, query, |matcher| {
-        if found.is_none() && quick && selects_few(ctl.heads, matcher) {
+        if found.is_none() && quick && room_for(db, 2) && selects_few(ctl.heads, matcher) {
             match kept(db, idx, ctl, matcher, key).and_then(|set| games_in(&set, position, ctl.cancel)) {
                 Err(SearchError::Busy) => {}
                 done => return done,
@@ -518,6 +518,14 @@ fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(
     let games = members.count();
     members.intersect(set);
     Ok((members, games))
+}
+
+/// Whether the budget holds `sets` sets of the database's records beside a
+/// pass's buffers without evicting what searches retained, a sort order above
+/// all: to build one again takes longer than a set saves, and more room.
+fn room_for<S: Store>(db: &S, sets: usize) -> bool {
+    let bytes = sets * Members::bytes(db.record_count() as usize + 1) + workers::threads() * BATCH_BYTES;
+    Hold::reserve_quietly(bytes).is_ok()
 }
 
 /// Whether the search of `matcher` seems to select at most one record in 32,
@@ -569,7 +577,7 @@ impl<'s> scan::Visit<(WordMarks<'s>, u64)> for Narrowing<'_, '_> {
     }
 
     fn reads(&self, numbers: RangeInclusive<u32>) -> bool {
-        self.1.any_near(numbers)
+        self.1.any_in(numbers)
     }
 }
 
@@ -856,7 +864,17 @@ fn search<S: Store>(
     sort: Sort,
 ) -> Result<Held<Vec<u32>>, SearchError> {
     if sort.key != SortKey::Number {
-        let set = with_matcher(db, idx, ctl, query, |matcher| marked(db, ctl, matcher, None))?;
+        let set = match room_for(db, 1) {
+            true => with_matcher(db, idx, ctl, query, |matcher| marked(db, ctl, matcher, None))?,
+            // The matches are listed first, and the set is made of them once
+            // the workers have returned their buffers.
+            false => {
+                let numbers = search(db, idx, ctl, query, Sort { key: SortKey::Number, descending: false })?;
+                let set = Members::new(db.record_count() as usize + 1)?;
+                numbers.iter().for_each(|&n| _ = set.insert(n));
+                set
+            }
+        };
         return members_in(db, idx, ctl, &set, set.count(), sort);
     }
     let found = Mutex::new(Hold::default());

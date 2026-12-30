@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use bridge::search::heads::{self, Built};
 use bridge::search::memory::{Cancel, Hold, budget, held};
 use bridge::search::query::Sort;
 use bridge::search::workers::{taken, threads};
@@ -12,6 +13,9 @@ use cbformat::fixture::{Builder, quiet};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::v2::HEADER_RECORD_SIZE;
 use cbformat::view::Base;
+
+mod common;
+use common::put;
 
 /// The budget is one per process: its checks run one after another.
 #[test]
@@ -87,6 +91,55 @@ fn a_search_in_a_position_needs_no_room_for_more_than_it_answers() {
     let free = BATCH_BYTES + 3 * SET;
     let taken = Hold::reserve(budget() - held() - free).unwrap();
     assert_eq!(ask("moves:7", &one(1..=60, free - SET / 2, true)).unwrap(), (0, 60));
+    drop(taken);
+}
+
+/// A search in a sort order that is kept is answered in it wherever there is
+/// room for a worker's buffer and the matches: neither the set of the matches
+/// nor one kept of the search evicts the order, which there would be no room
+/// to build again (#422). It runs in a child with a 16 MiB budget and one
+/// worker.
+#[test]
+fn a_kept_order_is_not_evicted_for_a_set() {
+    let env = [("OSCHESS_BRIDGE_SEARCH_MIB", "16"), ("OSCHESS_BRIDGE_THREADS", "1")];
+    if !common::in_child("a_kept_order_is_not_evicted_for_a_set", "BRIDGE_SEARCH_BUDGET_CHILD", &env) {
+        return;
+    }
+    const RECORDS: u32 = 800_000;
+    const SET: usize = RECORDS as usize / 8;
+    let mut b = Builder::new();
+    let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
+    put(b.game(e4), 0x8a, &77i16.to_le_bytes());
+    let f = b.write("budget-kept-order");
+    let file = std::fs::OpenOptions::new().write(true).open(f.dir().join("db.2cbh")).unwrap();
+    file.set_len((u64::from(RECORDS) + 1) * 192).unwrap();
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let Built::Ready(rows) = heads::build_base(&db, 1, &f.dir().join("rows"), &|| true).unwrap() else {
+        panic!("every record fits a row")
+    };
+    let idx = Indexes::shared();
+    idx.set_heads(Arc::new(rows));
+    let date = Sort::parse("date");
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    let numbers = |found| match found {
+        Selection::Numbers(numbers) => numbers.to_vec(),
+        _ => panic!("a search selects numbers"),
+    };
+
+    // Room for the buffer and most of a set.
+    let taken = Hold::reserve_quietly(budget() - held() - BATCH_BYTES - SET * 3 / 4).unwrap();
+    let before = idx.scanned();
+    let found = search::select(&db, &idx, Some("moves:77"), None, date).unwrap();
+    assert_eq!((numbers(found.0), idx.scanned() - before), (vec![1], u64::from(RECORDS)), "one pass");
+    drop(taken);
+
+    // Room for the buffer and the position's set, and half of another.
+    let taken = Hold::reserve_quietly(budget() - held() - BATCH_BYTES - SET * 3 / 2).unwrap();
+    let before = idx.scanned();
+    let position = Found { games: 1..=50, records: RECORDS, room: 0, scans: true };
+    let found = search::select_position(&db, &idx, Some("moves:77"), None, date, &position).unwrap();
+    assert_eq!((numbers(found.0), found.2), (vec![1], 50));
+    assert_eq!(idx.scanned() - before, u64::from(heads::BLOCK_ROWS), "the position's block");
     drop(taken);
 }
 
