@@ -699,8 +699,8 @@ beyond ply 20 are still replayed, for `position.games`.
 Without a set, the position's games are found as they are without `q`, and
 tested against it by a pass that reads only the blocks of 16,384 headers that
 hold some of them. What `q` itself needs, such as the names it is matched
-against, is read before that, once: for the events of a classic database that
-takes a pass over all of its headers.
+against, is read first and kept while the search memory has room: for the
+events of a classic database that takes a pass over all of its headers.
 
 On 4,000,000 generated games, a first window of a player's games in a position
 took 0.3-2.4 ms with the set kept, and 3.4-13 ms before.

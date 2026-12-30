@@ -52,7 +52,7 @@ use crate::search::workers;
 use crate::search::{Members, Position, SearchError};
 
 use super::Loaded;
-use super::answer::{Keep, replay_with, stats, walk};
+use super::answer::{Keep, replay_room, replay_with, stats, walk};
 use super::file::Bad;
 use super::follow::{Keys, standard_keys};
 use super::format::{MAX_PLY, Stats, TOP_GAMES};
@@ -73,8 +73,8 @@ impl Position for Games<'_> {
         games(self.loaded, self.board, cancel)
     }
 
-    fn scans(&self) -> Result<bool, SearchError> {
-        scans(self.loaded, self.board)
+    fn scans(&self) -> Result<Option<usize>, SearchError> {
+        Ok(scans(self.loaded, self.board)?.then(|| replay_room(self.loaded, self.board)))
     }
 
     fn among(&self, selected: &Members, cancel: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {

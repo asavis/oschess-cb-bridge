@@ -39,8 +39,8 @@ impl Position for Found {
         u64::from(*self.games.end())
     }
 
-    fn scans(&self) -> Result<bool, SearchError> {
-        Ok(self.scans)
+    fn scans(&self) -> Result<Option<usize>, SearchError> {
+        Ok(self.scans.then_some(self.room))
     }
 
     fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
@@ -154,17 +154,25 @@ fn a_kept_order_is_not_evicted_for_a_set() {
     assert_eq!(idx.scanned() - before, u64::from(heads::BLOCK_ROWS), "the position's block");
     drop(taken);
 
-    // Room to find the position's games, but not beside the names, nor
-    // beside a set of the search.
+    // Room to find the position's games, but not beside the names: with
+    // hardly any more, and with enough for all but them. The order stays, so
+    // no pass reads more than the position's block.
     let room = BATCH_BYTES + 3 * SET;
     let position = Found { games: 1..=50, records: RECORDS, room, scans: true };
     evict_all();
-    let taken = Hold::reserve_quietly(budget() - held() - room - SET - 100).unwrap();
-    for q in ["white:Solo", "white:Solo,Absent"] {
-        let found = search::select_position(&db, &idx, Some(q), None, None, &position).unwrap();
-        assert_eq!((numbers(found.0), found.2), (vec![1], 50), "{q}");
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    for (more, players) in [(SET + 100, ["Solo", "Solo,Absent"]), (BATCH_BYTES + 3 * SET + 100, ["Sol", "So,Absent"])] {
+        let taken = Hold::reserve_quietly(budget() - held() - room - more).unwrap();
+        for player in players {
+            let (q, before) = (format!("white:{player}"), idx.scanned());
+            let found = search::select_position(&db, &idx, Some(&q), None, date, &position).unwrap();
+            assert_eq!((numbers(found.0), found.2), (vec![1], 50), "{more} {q}");
+            assert_eq!(idx.scanned() - before, u64::from(heads::BLOCK_ROWS), "{more} {q}");
+        }
+        drop(taken);
+        evict_all();
+        drop(search::select(&db, &idx, None, None, date).unwrap());
     }
-    drop(taken);
 }
 
 /// Retained sort orders are evicted when a new one would not fit, and a

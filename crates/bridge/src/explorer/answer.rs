@@ -532,6 +532,12 @@ impl Keep for Counted {
     }
 }
 
+/// The bytes [`replay_with`] holds in the budget at most for `board`, whether
+/// it counts the games or lists them.
+pub(super) fn replay_room(loaded: &Loaded, board: &Board) -> usize {
+    loaded.base.deep_room(structure(board)) + (threads() / 2).max(1) * Counted::BYTES
+}
+
 /// The games that hold `board`'s structure, only those that hold it beyond
 /// the tree's plies when `beyond`, replayed to `target` from the move stream
 /// ([`IndexFile::deep_games`] names the candidates), each that reaches it

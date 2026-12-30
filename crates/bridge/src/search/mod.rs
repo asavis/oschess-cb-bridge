@@ -113,6 +113,14 @@ impl Indexes {
         lock(&self.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone())
     }
 
+    /// Drops the names and the sets of searches that are kept, where what a
+    /// position needs has no room beside them and evicts nothing. Both are
+    /// made again sooner than a sort order.
+    fn forget_names(&self) {
+        [&self.players, &self.tournaments, &self.annotators, &self.titles].into_iter().for_each(clear);
+        lock(&self.sets).clear();
+    }
+
     /// Whether a heads file is set that passes still read.
     pub fn has_usable_heads(&self) -> bool {
         self.heads().is_some()
@@ -255,15 +263,17 @@ impl Indexes {
     }
 }
 
+/// Drops what `slot` retains, unless it is being built right now.
+fn clear<T>(slot: &Slot<T>) {
+    if let Ok(mut s) = slot.try_lock() {
+        s.take();
+    }
+}
+
 impl Evict for Indexes {
     /// Drops what is retained, skipping what a build holds right now. Memory
     /// still in use by a request is returned when that request ends.
     fn evict(&self) {
-        fn clear<T>(slot: &Slot<T>) {
-            if let Ok(mut s) = slot.try_lock() {
-                s.take();
-            }
-        }
         // The slots stay: one being built keeps its place and is retained.
         if let Ok(orders) = self.orders.try_lock() {
             orders.values().for_each(|slot| clear(slot));
@@ -473,10 +483,9 @@ fn selected<S: Store>(
 /// search is tested on the position's games alone, in a pass over the blocks
 /// of records that hold them.
 ///
-/// A set only saves time: where the budget has no room for one beside the
-/// position's games and what searches retained, the search goes on without.
-/// The position's games are found with no names held, which can take as much
-/// room as finding them, and what searches retained gives way to them.
+/// All of it only saves time: where the budget has no room for it beside what
+/// searches retained, the position's games are found first and the names are
+/// read then, as they are where the heads file is missing.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -484,37 +493,41 @@ fn games_among<S: Store>(
     (query, key): (&Query, &str),
     position: &dyn Position,
 ) -> Result<(Members, u64), SearchError> {
-    let among = |set: Arc<Members>| unless_busy(games_in(&set, position, ctl.cancel));
-    if let Some(done) = idx.set(key).map_or(Ok(None), among)? {
+    if let Some(set) = idx.set(key)
+        && let Some(done) = unless_busy(games_in(&set, position, ctl.cancel))?
+    {
         return Ok(done);
     }
-    let members = match position.scans()? {
-        false => position.games(ctl.cancel)?,
-        true => {
-            if query.terms.iter().all(|term| term.values.len() == 1) {
-                let set = with_matcher(db, idx, ctl, query, |matcher| {
-                    let made = room_for(db, 2) && selects_few(ctl.heads, matcher);
-                    made.then(|| kept(db, idx, ctl, matcher, key)).transpose()
-                });
-                if let Some(done) = unless_busy(set)?.flatten().map_or(Ok(None), among)? {
-                    return Ok(done);
+    let tested = |matcher: &scan::Matcher<'_>, members: Members| {
+        let games = members.count();
+        Ok((narrowed(db, ctl, matcher, members, games)?, games))
+    };
+    if let Some(room) = position.scans()? {
+        let quick = query.terms.iter().all(|term| term.values.len() == 1);
+        // The set of the search, the position's and the answer.
+        let fits = || room_for(db, 3, room);
+        if quick && ctl.heads.is_some_and(heads::Heads::usable) && fits() {
+            let done = with_matcher(db, idx, ctl, query, |matcher| match () {
+                () if !fits() => Ok(None),
+                () if selects_few(ctl.heads, matcher) => {
+                    let set = kept(db, idx, ctl, matcher, key)?;
+                    games_in(&set, position, ctl.cancel).map(Some)
                 }
-            }
-            match unless_busy(position.games(ctl.cancel))? {
-                Some(members) => members,
-                None => {
-                    memory::evict_all();
-                    position.games(ctl.cancel)?
-                }
+                () => tested(matcher, position.games(ctl.cancel)?).map(Some),
+            });
+            if let Some(done) = unless_busy(done)?.flatten() {
+                return Ok(done);
             }
         }
-    };
-    let games = members.count();
-    if games == 0 {
+        if Hold::reserve_quietly(room + set_bytes(db)).is_err() {
+            idx.forget_names();
+        }
+    }
+    let members = position.games(ctl.cancel)?;
+    if members.count() == 0 {
         return Ok((members, 0));
     }
-    let members = with_matcher(db, idx, ctl, query, |matcher| narrowed(db, ctl, matcher, members, games))?;
-    Ok((members, games))
+    with_matcher(db, idx, ctl, query, |matcher| tested(matcher, members))
 }
 
 /// What was found, or `None` where there was no room to find it.
@@ -536,14 +549,19 @@ fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(
     Ok((members, games))
 }
 
-/// Whether the budget holds `sets` sets of the database's records beside a
-/// pass's buffers without evicting what searches retained, a sort order above
-/// all: to build one again takes longer than a set saves, and more room. It
-/// is asked with everything else the pass needs already held.
-fn room_for<S: Store>(db: &S, sets: usize) -> bool {
+/// The bytes of a set of the database's records.
+fn set_bytes<S: Store>(db: &S) -> usize {
+    Members::bytes(db.record_count() as usize + 1)
+}
+
+/// Whether the budget holds `sets` sets of the database's records and `more`
+/// bytes beside a pass's buffers without evicting what searches retained, a
+/// sort order above all: to build one again takes longer than a set saves, and
+/// more room. It counts what is held as it is asked, so what else the pass
+/// needs is held by then.
+fn room_for<S: Store>(db: &S, sets: usize, more: usize) -> bool {
     let buffers = workers::most(workers::threads(), BATCH_BYTES) * BATCH_BYTES;
-    let bytes = sets * Members::bytes(db.record_count() as usize + 1) + buffers;
-    Hold::reserve_quietly(bytes).is_ok()
+    Hold::reserve_quietly(sets * set_bytes(db) + buffers + more).is_ok()
 }
 
 /// Whether the search of `matcher` seems to select at most one record in 32,
@@ -883,7 +901,7 @@ fn search<S: Store>(
 ) -> Result<Held<Vec<u32>>, SearchError> {
     let found = Mutex::new(Hold::default());
     let (set, parts) = with_matcher(db, idx, ctl, query, |matcher| {
-        if sort.key != SortKey::Number && room_for(db, 1) {
+        if sort.key != SortKey::Number && room_for(db, 1, 0) {
             return Ok((Some(marked(db, ctl, matcher, None)?), Vec::new()));
         }
         let list = |_| Ok((Vec::new(), Allowance::new(&found)));
