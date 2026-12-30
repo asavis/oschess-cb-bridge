@@ -434,11 +434,17 @@ fn selected<S: Store>(
                     let games = members.count();
                     (members, games)
                 }
-                false => games_among(position, &*set_of(db, idx, &ctl, &query, q)?, cancel)?,
+                false => games_among(position, cancel, || set_of(db, idx, &ctl, &query, q))?,
             };
             (members_in(db, idx, &ctl, &members, members.count(), sort)?, games)
         }
     };
+    // What was found with nothing left to look at, after a wait for a worker
+    // for example, stopped nowhere: a request superseded meanwhile gets its
+    // `409` here, as one with a kept result does.
+    if cancel.is_cancelled() {
+        return Err(SearchError::Superseded);
+    }
     let numbers = Arc::new(numbers);
     let mut results = lock(&idx.results);
     results.push_back(Kept { query: key, position: at, numbers: numbers.clone(), games });
@@ -450,14 +456,28 @@ fn selected<S: Store>(
     Ok((Selection::Numbers(numbers), sort, games))
 }
 
-/// The games of `position` that are in `selected`, and how many it has in all.
-fn games_among(position: &dyn Position, selected: &Members, cancel: &Cancel) -> Result<(Members, u64), SearchError> {
-    if let Some(found) = position.among(selected, cancel)? {
-        return Ok(found);
+/// The games of `position` that are in the set `selected` gives, and how many
+/// it has in all. The set may cost a pass over the database: it is asked for
+/// first only where it can save a scan of every game, and not at all for a
+/// position that no game reaches.
+fn games_among(
+    position: &dyn Position,
+    cancel: &Cancel,
+    selected: impl Fn() -> Result<Arc<Members>, SearchError>,
+) -> Result<(Members, u64), SearchError> {
+    let mut set = None;
+    if position.scans()? {
+        let selected = selected()?;
+        if let Some(found) = position.among(&selected, cancel)? {
+            return Ok(found);
+        }
+        set = Some(selected);
     }
     let mut members = position.games(cancel)?;
     let games = members.count();
-    members.intersect(selected);
+    if games > 0 {
+        members.intersect(&*set.map_or_else(selected, Ok)?);
+    }
     Ok((members, games))
 }
 

@@ -768,6 +768,9 @@ fn a_position_no_game_reaches_and_a_list_without_one() {
         let body = answered(bridge.port, &list(&id, "4k3/8/8/8/8/8/8/4K3 w - - 0 1", extra));
         assert!(body.contains(r#""games":0},"rows":[]"#) && body.contains(r#""total":0"#), "{body}");
     }
+    // The search beside it was never evaluated: no pass over the records.
+    let indexes = bridge.app.catalog.get(&id).unwrap().open().unwrap().indexes;
+    assert_eq!(indexes.scanned(), 0);
     for extra in ["", "?variant=chess960"] {
         let body = answered(bridge.port, &format!("/v1/databases/{id}/games{extra}"));
         assert!(!body.contains("position") && body.contains(r#""total":57"#), "{body}");

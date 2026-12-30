@@ -178,6 +178,12 @@ pub trait Position {
     /// shared workers; `Superseded` once `cancel` is.
     fn games(&self, cancel: &Cancel) -> Result<Members, SearchError>;
 
+    /// Whether finding the position's games scans every game of the database,
+    /// which [`Position::among`] may save.
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(false)
+    }
+
     /// The position's games among `selected`, and how many it has in all,
     /// where looking at each selected game alone is less work than finding
     /// all of the position's; `None` where it is not, and the caller finds

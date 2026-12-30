@@ -73,6 +73,10 @@ impl Position for Games<'_> {
         games(self.loaded, self.board, cancel)
     }
 
+    fn scans(&self) -> Result<bool, SearchError> {
+        scans(self.loaded, self.board)
+    }
+
     fn among(&self, selected: &Members, cancel: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {
         let Some(games) = few(self.loaded, self.board, selected, cancel)? else { return Ok(None) };
         let members = Members::new(self.loaded.records() as usize + 1)?;
@@ -87,6 +91,13 @@ impl Position for Games<'_> {
     }
 }
 
+/// Whether finding the games of `board` in the index `loaded` scans every game
+/// ([`scan`]): more reach it within the tree's plies than the tree names.
+fn scans(loaded: &Loaded, board: &Board) -> Result<bool, SearchError> {
+    let tree = loaded.lookup(board.hash()).map_err(damaged)?;
+    Ok(tree.is_some_and(|tree| tree.counts.games > TOP_GAMES as u64))
+}
+
 /// Records of the stream a scan passes in the time that one game takes to be
 /// replayed to a position, at least.
 const SCANNED_A_REPLAY: u64 = 32;
@@ -94,7 +105,7 @@ const SCANNED_A_REPLAY: u64 = 32;
 /// How many games of the index `loaded` reach `board`, when `selected` holds
 /// so few that replaying each of them is less work than finding the games of
 /// the position (#422): the position's games within the tree's plies are then
-/// found by a scan of every game ([`scan`]). `None` when it holds more, and
+/// found by a scan of every game ([`scans`]). `None` when it holds more, and
 /// when finding them needs no scan. Counting them still replays the games that
 /// may reach the position beyond those plies, selected or not, as the
 /// explorer does. `Superseded` once `cancel` is.
@@ -108,12 +119,8 @@ pub(super) fn few(
     if cancel.is_cancelled() {
         return Err(SearchError::Superseded);
     }
-    if selected.count().saturating_mul(SCANNED_A_REPLAY) > u64::from(loaded.records()) {
+    if selected.count().saturating_mul(SCANNED_A_REPLAY) > u64::from(loaded.records()) || !scans(loaded, board)? {
         return Ok(None);
-    }
-    match loaded.lookup(board.hash()).map_err(damaged)? {
-        Some(tree) if tree.counts.games > TOP_GAMES as u64 => {}
-        _ => return Ok(None),
     }
     let stats = stats(loaded, board, cancel).map_err(|e| stopped(e, cancel))?;
     Ok(stats.map(|s| s.counts.games))

@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 
-use bridge::search::{self, Indexes, SearchError, Selection, SuggestField};
+use bridge::search::memory::Cancel;
+use bridge::search::{self, Indexes, Members, Position, SearchError, Selection, SuggestField};
 use cbformat::fixture::{Builder, TempDb, quiet};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::view::Base;
@@ -121,6 +122,69 @@ fn a_search_set_is_found_once_and_kept_with_the_latest() {
     assert!(!std::sync::Arc::ptr_eq(&set, &after), "four later searches pushed it out");
     assert!(idx.scanned() > kept);
     assert_eq!(after.iter().collect::<Vec<_>>(), [7, 10]);
+}
+
+/// A position of the records `games`, found after `before` ran.
+struct Found<'a>(&'a [u32], &'a dyn Fn());
+
+impl Position for Found<'_> {
+    fn key(&self) -> u64 {
+        self.0.iter().map(|&n| u64::from(n)).sum()
+    }
+
+    fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+        self.1();
+        let members = Members::new(100)?;
+        self.0.iter().for_each(|&n| assert!(members.insert(n)));
+        Ok(members)
+    }
+}
+
+/// A request superseded while its position's games are found, with nothing
+/// left to look at after, answers `Superseded` (#422): with a search whose set
+/// is kept, with none, and for a position without games. Nothing is kept of it.
+#[test]
+fn a_request_superseded_as_it_ends_is_not_answered() {
+    let f = fixture("search-superseded-late", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    unbusy(|| search::matching(&db, &idx, "tc:blitz")).unwrap();
+    let newer = || drop(search::select(&db, &idx, Some(""), Some("tab"), None).unwrap());
+    for q in [Some("tc:blitz"), None] {
+        for games in [&[3, 7, 10][..], &[]] {
+            let list = |then: &dyn Fn()| {
+                unbusy(|| search::select_position(&db, &idx, q, Some("tab"), None, &Found(games, then)))
+            };
+            let superseded = list(&newer).map(|_| ());
+            assert!(matches!(superseded, Err(SearchError::Superseded)), "{q:?} {games:?}: {superseded:?}");
+            let asked = std::cell::Cell::new(false);
+            let (_, _, all) = list(&|| asked.set(true)).unwrap();
+            assert!(asked.get(), "{q:?} {games:?}: what the superseded one found was kept");
+            assert_eq!(all, games.len() as u64);
+        }
+    }
+}
+
+/// A position without games needs no pass for the search beside it; one with
+/// games needs one, and the next positions none (#422).
+#[test]
+fn a_position_needs_one_pass_for_its_search_at_most() {
+    let f = fixture("search-position-passes", &[]);
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::default();
+    let list = |games: &[u32]| {
+        let found =
+            unbusy(|| search::select_position(&db, &idx, Some("tc:blitz"), None, None, &Found(games, &|| ()))).unwrap();
+        let Selection::Numbers(numbers) = found.0 else { panic!("a search selects numbers") };
+        (numbers.to_vec(), found.2)
+    };
+    assert_eq!(list(&[]), (vec![], 0));
+    assert_eq!(idx.scanned(), 0, "no game, no pass");
+    assert_eq!(list(&[3, 7]), (vec![7], 2));
+    let once = idx.scanned();
+    assert!(once > 0);
+    assert_eq!(list(&[4, 7, 10]), (vec![7, 10], 3));
+    assert_eq!(idx.scanned(), once, "the search's set was kept");
 }
 
 /// [`unbusy`] asks a call again while it answers `WorkersBusy`, returns the
