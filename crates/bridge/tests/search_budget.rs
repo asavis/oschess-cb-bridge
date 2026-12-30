@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use bridge::search::heads::{self, Built};
-use bridge::search::memory::{Cancel, Hold, budget, held};
+use bridge::search::memory::{Cancel, Hold, budget, evict_all, held};
 use bridge::search::query::Sort;
 use bridge::search::workers::{taken, threads};
 use bridge::search::{self, BATCH_BYTES, Indexes, Members, Position, SearchError, Selection, SuggestField, Suggestion};
@@ -27,7 +27,7 @@ fn the_search_budget() {
 }
 
 /// A position of the games `games` of a database of `records`, whose finding
-/// takes `room` bytes besides their set.
+/// takes `room` bytes besides their set, for which nothing gives way.
 struct Found {
     games: std::ops::RangeInclusive<u32>,
     records: u32,
@@ -44,7 +44,7 @@ impl Position for Found {
     }
 
     fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
-        let _room = Hold::reserve(self.room)?;
+        let _room = Hold::reserve_quietly(self.room)?;
         let members = Members::new(self.records as usize + 1)?;
         self.games.clone().for_each(|n| assert!(members.insert(n)));
         Ok(members)
@@ -152,6 +152,18 @@ fn a_kept_order_is_not_evicted_for_a_set() {
     let found = search::select_position(&db, &idx, Some("moves:77"), None, date, &position).unwrap();
     assert_eq!((numbers(found.0), found.2), (vec![1], 50));
     assert_eq!(idx.scanned() - before, u64::from(heads::BLOCK_ROWS), "the position's block");
+    drop(taken);
+
+    // Room to find the position's games, but not beside the names, nor
+    // beside a set of the search.
+    let room = BATCH_BYTES + 3 * SET;
+    let position = Found { games: 1..=50, records: RECORDS, room, scans: true };
+    evict_all();
+    let taken = Hold::reserve_quietly(budget() - held() - room - SET - 100).unwrap();
+    for q in ["white:Solo", "white:Solo,Absent"] {
+        let found = search::select_position(&db, &idx, Some(q), None, None, &position).unwrap();
+        assert_eq!((numbers(found.0), found.2), (vec![1], 50), "{q}");
+    }
     drop(taken);
 }
 

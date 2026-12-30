@@ -475,6 +475,8 @@ fn selected<S: Store>(
 ///
 /// A set only saves time: where the budget has no room for one beside the
 /// position's games and what searches retained, the search goes on without.
+/// The position's games are found with no names held, which can take as much
+/// room as finding them, and what searches retained gives way to them.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -482,31 +484,45 @@ fn games_among<S: Store>(
     (query, key): (&Query, &str),
     position: &dyn Position,
 ) -> Result<(Members, u64), SearchError> {
-    if let Some(set) = idx.set(key) {
-        match games_in(&set, position, ctl.cancel) {
-            Err(SearchError::Busy) => {}
-            done => return done,
-        }
+    let among = |set: Arc<Members>| unless_busy(games_in(&set, position, ctl.cancel));
+    if let Some(done) = idx.set(key).map_or(Ok(None), among)? {
+        return Ok(done);
     }
-    let found = match position.scans()? {
-        true => None,
-        false => match position.games(ctl.cancel)? {
-            none if none.count() == 0 => return Ok((none, 0)),
-            some => Some(some),
-        },
-    };
-    let quick = query.terms.iter().all(|term| term.values.len() == 1);
-    with_matcher(db, idx, ctl, query, |matcher| {
-        if found.is_none() && quick && room_for(db, 2) && selects_few(ctl.heads, matcher) {
-            match kept(db, idx, ctl, matcher, key).and_then(|set| games_in(&set, position, ctl.cancel)) {
-                Err(SearchError::Busy) => {}
-                done => return done,
+    let members = match position.scans()? {
+        false => position.games(ctl.cancel)?,
+        true => {
+            if query.terms.iter().all(|term| term.values.len() == 1) {
+                let set = with_matcher(db, idx, ctl, query, |matcher| {
+                    let made = room_for(db, 2) && selects_few(ctl.heads, matcher);
+                    made.then(|| kept(db, idx, ctl, matcher, key)).transpose()
+                });
+                if let Some(done) = unless_busy(set)?.flatten().map_or(Ok(None), among)? {
+                    return Ok(done);
+                }
+            }
+            match unless_busy(position.games(ctl.cancel))? {
+                Some(members) => members,
+                None => {
+                    memory::evict_all();
+                    position.games(ctl.cancel)?
+                }
             }
         }
-        let members = found.map_or_else(|| position.games(ctl.cancel), Ok)?;
-        let games = members.count();
-        Ok((narrowed(db, ctl, matcher, members, games)?, games))
-    })
+    };
+    let games = members.count();
+    if games == 0 {
+        return Ok((members, 0));
+    }
+    let members = with_matcher(db, idx, ctl, query, |matcher| narrowed(db, ctl, matcher, members, games))?;
+    Ok((members, games))
+}
+
+/// What was found, or `None` where there was no room to find it.
+fn unless_busy<T>(found: Result<T, SearchError>) -> Result<Option<T>, SearchError> {
+    match found {
+        Err(SearchError::Busy) => Ok(None),
+        found => found.map(Some),
+    }
 }
 
 /// The games of `position` in `set`, and how many it has in all.
