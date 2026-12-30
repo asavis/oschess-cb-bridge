@@ -97,22 +97,25 @@ impl EntityFile {
             return Err(bad("bad magic".into()));
         }
         let (data, extra) = (h.le_i32::<0x0c>(), h.le_i32::<0x18>());
-        // More than is known, in a header that the file holds whole.
-        let whole = u64::try_from(extra).is_ok_and(|extra| HEADER as u64 + extra <= len);
-        let more = |what: String| if whole { beyond(named(what)) } else { bad(what) };
         if data < min_data as i32 {
             return Err(bad(format!("record data size {data}")));
         }
-        if data > MAX_DATA {
-            return Err(more(format!("record data size {data}")));
+        if extra != 0 && extra < 4 {
+            return Err(bad(format!("{extra} extra header bytes")));
         }
-        match extra {
-            0 | 4 => {}
-            5.. => return Err(more(format!("{extra} extra header bytes"))),
-            _ => return Err(bad(format!("{extra} extra header bytes"))),
+        let header = HEADER as u64 + extra as u64;
+        let record = LINKS as u64 + data as u64;
+        // More than is known: a later version's, in a file made up of its
+        // header and whole records.
+        let more = if data > MAX_DATA {
+            Some(format!("record data size {data}"))
+        } else {
+            (extra > 4).then(|| format!("{extra} extra header bytes"))
+        };
+        if let Some(what) = more {
+            let whole = len.checked_sub(header).is_some_and(|records| records.is_multiple_of(record));
+            return Err(if whole { beyond(named(what)) } else { bad(what) });
         }
-        let header = (HEADER + extra as usize) as u64;
-        let record = (LINKS + data as usize) as u64;
         let count = len.saturating_sub(header) / record;
         Ok(EntityFile { file, header, record, count })
     }

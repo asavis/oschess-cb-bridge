@@ -44,8 +44,8 @@ impl Known {
 
     /// Why another file of a database of format `version` is refused whose
     /// header states more than the reader takes: a later version may have
-    /// added it. A reader asks here for nothing else: what is less than known
-    /// or runs past the file is damage in any version.
+    /// added it. A reader asks here last, once nothing in the header is less
+    /// than known or runs past the file, which is damage in any version.
     pub(crate) fn beyond(&self, version: u8, what: String) -> Error {
         if version > self.latest {
             Error::Newer(format!("{what}, in format version {version}"))

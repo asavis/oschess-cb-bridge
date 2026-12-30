@@ -56,32 +56,38 @@ impl Entities {
             return Err(bad(format!("size {header_size} for {ntypes} types in a {len}-byte file")));
         }
         let (header_size, ntypes) = (header_size as usize, ntypes as usize);
-        if ntypes > MAX_TYPES || header_size > MAX_ENTITY_HEADER {
-            return Err(beyond(named(format!("size {header_size} for {ntypes} types"))));
-        }
-        let d = file.read(0, header_size)?;
+        // The first thing in the header that is more than known.
+        let mut more = (ntypes > MAX_TYPES || header_size > MAX_ENTITY_HEADER)
+            .then(|| format!("size {header_size} for {ntypes} types"));
+        let d = file.read(0, header_size.min(MAX_ENTITY_HEADER))?;
         // After the first 8 bytes, 20 per type: the checks above make room
-        // for every one.
+        // for every one, but in a header longer than is read.
         let entries = d.get(8..).unwrap_or_default().as_chunks::<20>().0;
-        let mut types = Vec::with_capacity(ntypes);
-        let mut container_offset = Vec::with_capacity(ntypes);
+        let mut types = Vec::with_capacity(ntypes.min(entries.len()));
+        let mut container_offset = Vec::with_capacity(ntypes.min(entries.len()));
         let mut block_size = 0usize;
         for (i, t) in entries.iter().take(ntypes).enumerate() {
-            let size = t.be_i32::<0>();
-            let container = || format!("type {i} container size {size}");
+            let (size, count) = (t.be_i32::<0>(), t.be_i64::<4>());
             if size < 0 {
-                return Err(bad(container()));
+                return Err(bad(format!("type {i} container size {size}")));
             }
-            if size > MAX_CONTAINER {
-                return Err(beyond(named(container())));
-            }
-            let count = t.be_i64::<4>();
             if count < 0 {
                 return Err(bad(format!("type {i} count {count}")));
             }
+            if size > MAX_CONTAINER {
+                more.get_or_insert_with(|| format!("type {i} container size {size}"));
+            }
             types.push((size as usize, count, t.be_i64::<12>()));
             container_offset.push(block_size);
-            block_size += size as usize; // at most MAX_TYPES · MAX_CONTAINER
+            block_size = block_size.saturating_add(size as usize); // at most MAX_TYPES · MAX_CONTAINER, or refused below
+        }
+        if let Some(what) = more {
+            // The file must hold the entities counted, to its last container.
+            let whole = types.iter().zip(&container_offset).all(|(&(size, count, _), &at)| {
+                let before = (count as u128).saturating_sub(1) * block_size as u128;
+                count == 0 || header_size as u128 + before + (at as u128) + size as u128 <= u128::from(len)
+            });
+            return Err(if whole { beyond(named(what)) } else { bad(what) });
         }
         Ok(Entities { file, len, header_size, types, container_offset, block_size })
     }

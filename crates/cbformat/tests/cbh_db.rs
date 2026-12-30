@@ -242,7 +242,10 @@ fn damaged_files_are_refused() {
         for len in 28..=32 {
             with(".cbp", entity(0, 4, len), &damaged);
         }
-        for (data, extra) in [(-1, 4), (100, -1), (100, 3), (100, i32::MAX)] {
+        // Two whole records, then the last cut short.
+        with(".cbp", entity(70_000, 4, 32 + 2 * 70_009), more);
+        with(".cbp", entity(70_000, 4, 32 + 2 * 70_009 - 1), &damaged);
+        for (data, extra) in [(-1, 4), (100, -1), (100, 3), (100, i32::MAX), (70_000, 3), (70_000, -1), (-1, 8)] {
             with(".cbp", entity(data, extra, 40), &damaged);
         }
         for bytes in [Vec::new(), cbp[..27].to_vec(), vec![0; 40], cbp.clone()] {
@@ -369,9 +372,18 @@ fn a_move_file_over_4_gib_is_read_through_cbj() {
     cbh[5] = 12;
     std::fs::write(path(".cbh"), cbh).unwrap();
     assert!(matches!(Database::open(f.base()), Err(Error::Format(_))));
+    // It has to hold the record it counts.
     short[4..8].copy_from_slice(&5000i32.to_le_bytes());
-    std::fs::write(path(".cbj"), short).unwrap();
-    assert!(matches!(Database::open(f.base()), Err(Error::Newer(_))));
+    for (len, whole) in [(32, false), (32 + 120, false), (32 + 4999, false), (32 + 5000, true)] {
+        short.resize(len, 0);
+        std::fs::write(path(".cbj"), &short).unwrap();
+        let e = Database::open(f.base()).err().unwrap();
+        assert_eq!(matches!(e, Error::Newer(_)), whole, "{len} bytes: {e}");
+        assert!(whole || matches!(e, Error::Format(_)), "{len} bytes: {e}");
+    }
+    short[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    std::fs::write(path(".cbj"), &short).unwrap();
+    assert!(matches!(Database::open(f.base()), Err(Error::Format(_))));
 }
 
 /// A tournament's type byte, at 0x4a of its `.cbt` record (#268), keeps its

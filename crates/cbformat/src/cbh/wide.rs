@@ -34,7 +34,8 @@ impl Wide {
             Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(bad("missing")),
             Err(e) => return Err(e),
         };
-        if file.size()? < HEADER as u64 {
+        let len = file.size()?;
+        if len < HEADER as u64 {
             return Err(bad("shorter than its header"));
         }
         let mut h = [0u8; HEADER];
@@ -44,7 +45,10 @@ impl Wide {
             return Err(bad(&format!("record size {record} holds no 64-bit offsets")));
         }
         if record > 4096 {
-            return Err(beyond(needed(&format!("record size {record}"))));
+            // A later version's, in a file that holds the records it counts.
+            let what = format!("record size {record}");
+            let whole = u64::try_from(count).is_ok_and(|count| HEADER as u64 + record as u64 * count <= len);
+            return Err(if whole { beyond(needed(&what)) } else { bad(&what) });
         }
         Ok(Wide { file, record: record as u64, count: count.max(0) as u32 })
     }
