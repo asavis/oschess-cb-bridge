@@ -318,6 +318,17 @@ fn a_kept_set_takes_no_room_from_a_position() {
             }
         }
     }
+    // An order is not given up for a deep block that has no room.
+    evict_all();
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    let taken = Hold::reserve_quietly(budget() - held() - 64).unwrap();
+    let before = idx.scanned();
+    let mut board = Board::startpos();
+    words(&mut board, "e2e4");
+    assert!(matches!(explorer::deep_stats(&loaded, &board, &Cancel::never()), Err(Bad::Busy)));
+    drop(search::select(&db, &idx, None, None, date).unwrap());
+    assert_eq!(idx.scanned(), before, "the order stays");
+    drop(taken);
     drop(loaded);
     std::fs::remove_dir_all(&dir).unwrap();
 }
