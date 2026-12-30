@@ -218,15 +218,16 @@ owner's order.
 
 ### Privacy
 
-The bridge collects no information about you or your databases, and about your
-computer only what a failure report names. It serves your databases only to the
+The bridge collects no information about you, and about your databases and your
+computer only what a failure report holds. It serves your databases only to the
 oschess page in a browser on the same computer, over the loopback address
 `127.0.0.1`, and only to a browser that holds the pairing code.
 
 It goes online for its own updates, for Stockfish, for Microsoft's WebView2
 runtime where Windows lacks it, and to send oschess a report when something of
 its own fails. Failure reports are on until you turn off «Send failure reports»
-in the settings. They can name your chess engine, but no user, computer,
+in the settings. A report can name your chess engine, and can say what went
+wrong with a database, which it gives by a code. It names no user, computer,
 database, game or path. [docs/privacy.md](docs/privacy.md) is the whole text:
 what goes where, when, and what turns it off.
 
