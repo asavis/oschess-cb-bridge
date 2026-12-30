@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use cbformat::replay::word_of;
+use chesscore::{Board, Move};
+
 use crate::fetch::Cloud;
 use crate::machine::Machine;
 
@@ -21,6 +24,39 @@ pub(crate) fn until(what: &str, limit: Duration, mut done: impl FnMut() -> bool)
     while !done() {
         assert!(Instant::now() < deadline, "{what} (waited {limit:?})");
         std::thread::sleep(POLL);
+    }
+}
+
+/// Random legal games (xorshift), the same in every run.
+pub(crate) struct RandomGames(u64);
+
+impl RandomGames {
+    pub(crate) fn new() -> RandomGames {
+        RandomGames(0x9e37_79b9_7f4a_7c15)
+    }
+
+    /// A number below `n`.
+    pub(crate) fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    /// A game of `plies` at most from `start`: each position before its move,
+    /// the move and its word.
+    pub(crate) fn game(&mut self, start: &Board, plies: usize) -> Vec<(Board, Move, u16)> {
+        let (mut board, mut game) = (start.clone(), Vec::new());
+        while game.len() < plies {
+            let moves = board.legal_moves();
+            if moves.is_empty() {
+                break;
+            }
+            let mv = moves[self.below(moves.len())];
+            game.push((board.clone(), mv, word_of(&board, mv).unwrap()));
+            board.play_unchecked(mv);
+        }
+        game
     }
 }
 

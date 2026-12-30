@@ -19,10 +19,13 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cbformat::file::read_exact_at;
-use chesscore::{Bitboard, Color, Piece, Replayer};
+use cbformat::movetable::{self, Captured, FIRST_CASTLE_960, MoveWord};
+use cbformat::replay;
+use chesscore::{Bitboard, Board, Color, Piece, Square};
 
 use crate::indexdir::{self, crc32, u32_at, u64_at};
 use crate::search::SearchError;
@@ -33,7 +36,7 @@ use super::file::{Bad, write_at};
 use super::fragment::Variant;
 use super::map::Map;
 use super::runs::Progress;
-use super::stream::{Stream, moves, standard};
+use super::stream::{Stream, standard};
 
 const MAGIC: [u8; 8] = *b"OSCBMSK\0";
 const VERSION: u32 = 1;
@@ -139,36 +142,171 @@ impl Row {
         })
     }
 
-    /// Adds the position `board` to the row.
-    fn see(&mut self, board: &Replayer) {
+    /// The row of the position `board` alone.
+    fn of(board: &Board) -> Row {
+        let mut row = Row { indexed: true, ..Row::default() };
         for color in Color::ALL {
             let c = color.index();
             let of = |piece: Piece| board.colored(piece, color);
-            self.pawns[c] |= of(Piece::Pawn);
-            self.minors[c] |= of(Piece::Knight) | of(Piece::Bishop);
-            self.majors[c] |= of(Piece::Rook) | of(Piece::Queen);
-            for k in 0..COUNTED {
-                let Some(piece) = Piece::from_index(k) else { continue };
-                let n = of(piece).count_ones().min(u32::from(MOST)) as u8;
-                self.least[c][k] = self.least[c][k].min(n);
-                self.most[c][k] = self.most[c][k].max(n);
+            row.pawns[c] = of(Piece::Pawn);
+            row.minors[c] = of(Piece::Knight) | of(Piece::Bishop);
+            row.majors[c] = of(Piece::Rook) | of(Piece::Queen);
+            for (k, n) in counts(board)[c].into_iter().enumerate() {
+                (row.least[c][k], row.most[c][k]) = (n.min(MOST), n.min(MOST));
             }
         }
+        row
     }
 
     /// The row of a line from `start` (the standard start for `None`) whose
-    /// move words are `words`, every position of it seen.
-    pub(super) fn of_line(start: Option<chesscore::Board>, words: impl Iterator<Item = u16>) -> Result<Row, Bad> {
-        let mut row = Row { least: [[MOST; COUNTED]; 2], indexed: true, ..Row::default() };
-        let mut board = Replayer::new(start.unwrap_or_else(|| standard().clone()));
-        row.see(&board);
-        let moves = moves();
-        for word in words {
-            let mv = moves.get(usize::from(word)).copied().flatten().ok_or(Bad::Corrupt("stream word"))?;
-            board.play(mv);
-            row.see(&board);
+    /// move words are `words`, every position of it seen. The words are
+    /// followed without a board, as [`super::follow`] follows them: each names
+    /// the piece it moves and where to, what it takes and what a pawn becomes,
+    /// and was checked when the stream was written ([`Mark`]).
+    pub(super) fn of_line(start: Option<&Board>, mut words: impl Iterator<Item = u16>) -> Result<Row, Bad> {
+        static STANDARD: OnceLock<(Row, Counts)> = OnceLock::new();
+        let from = |board: &Board| (Row::of(board), counts(board));
+        let (mut row, mut now) = match start {
+            Some(board) => from(board),
+            None => *STANDARD.get_or_init(|| from(standard())),
+        };
+        let marks = Marks::new();
+        // The masks by a mark's number of them, the last two for the kings'.
+        let mut seen = [0; 8];
+        words.try_for_each(|word| {
+            let mark = marks.of(word)?;
+            seen[mark.mask()] |= mark.square();
+            if mark.counts() {
+                let (us, taken, becomes) = mark.count(&mut now);
+                if let Some(k) = taken {
+                    row.least[1 - us][k] = row.least[1 - us][k].min(now[1 - us][k]);
+                }
+                if let Some(k) = becomes {
+                    let pawn = Piece::Pawn.index();
+                    row.least[us][pawn] = row.least[us][pawn].min(now[us][pawn]);
+                    row.most[us][k] = row.most[us][k].max(now[us][k].min(MOST));
+                }
+            }
+            Ok(())
+        })?;
+        for c in 0..2 {
+            row.pawns[c] |= seen[c];
+            row.minors[c] |= seen[2 + c];
+            row.majors[c] |= seen[4 + c];
         }
         Ok(row)
+    }
+}
+
+/// How many of each counted kind ([`Piece::index`]) each side has.
+pub(super) type Counts = [[u8; COUNTED]; 2];
+
+pub(super) fn counts(board: &Board) -> Counts {
+    Color::ALL.map(|color| {
+        let mut of = [0; COUNTED];
+        for (k, n) in of.iter_mut().enumerate() {
+            *n = Piece::from_index(k).map_or(0, |piece| board.colored(piece, color).count_ones() as u8);
+        }
+        of
+    })
+}
+
+/// What a move word adds to a row, from the move table, in four bytes: the
+/// square a man ends on (bits 0-5) and the mask it is of (6-8: pawns, minor
+/// pieces, major pieces, kings, white's then black's of each), for castling
+/// the rook's; and where the word changes a side's counts ([`Mark::COUNTS`]),
+/// the kind it takes (10-12, with [`Mark::TAKES`]) and the kind a pawn becomes
+/// (14-16, with [`Mark::BECOMES`]). A word that names no move of standard
+/// chess has none, 0.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mark(u32);
+
+/// The marks of the move words.
+#[derive(Clone, Copy)]
+pub(super) struct Marks(&'static [Mark]);
+
+impl Marks {
+    pub fn new() -> Marks {
+        static MARKS: OnceLock<Vec<Mark>> = OnceLock::new();
+        let made = || (0..FIRST_CASTLE_960).map(|word| Mark::of(word).unwrap_or_default()).collect();
+        Marks(MARKS.get_or_init(made))
+    }
+
+    /// The mark of `word`; `Corrupt` when it names no move of standard chess,
+    /// which no stream holds.
+    #[inline]
+    pub fn of(self, word: u16) -> Result<Mark, Bad> {
+        let mark = self.0.get(usize::from(word)).filter(|m| m.0 & Mark::NAMED != 0);
+        mark.copied().ok_or(Bad::Corrupt("stream word"))
+    }
+}
+
+impl Mark {
+    const COUNTS: u32 = 1 << 9;
+    const TAKES: u32 = 1 << 13;
+    const BECOMES: u32 = 1 << 17;
+    const NAMED: u32 = 1 << 18;
+
+    fn of(word: u16) -> Option<Mark> {
+        // Each kind's mask: pawns, knights, bishops, rooks, queens, kings.
+        let mask = |piece: Piece, color: Color| ([0, 1, 1, 2, 2, 3][piece.index()] * 2 + color.index() as u32) << 6;
+        let to = replay::standard_move(word)?.to;
+        let bits = match movetable::decode(word)? {
+            MoveWord::Normal { color, piece, captured, promotion, .. } => {
+                let taken = match captured {
+                    Captured::Nothing => None,
+                    Captured::EnPassant | Captured::Pawn => Some(Piece::Pawn),
+                    Captured::Knight => Some(Piece::Knight),
+                    Captured::Bishop => Some(Piece::Bishop),
+                    Captured::Rook => Some(Piece::Rook),
+                    Captured::Queen => Some(Piece::Queen),
+                };
+                let becomes = promotion.map(Piece::from);
+                to.index() as u32
+                    | mask(becomes.unwrap_or(piece.into()), color.into())
+                    | taken.map_or(0, |p| Mark::COUNTS | Mark::TAKES | (p.index() as u32) << 10)
+                    | becomes.map_or(0, |p| Mark::COUNTS | Mark::BECOMES | (p.index() as u32) << 14)
+            }
+            MoveWord::Castle { color, side } => {
+                let file = if side == movetable::CastleSide::Short { 5 } else { 3 };
+                Square::new(file, to.rank()).index() as u32 | mask(Piece::Rook, color.into())
+            }
+            MoveWord::Null | MoveWord::Castle960 { .. } => return None,
+        };
+        Some(Mark(bits | Mark::NAMED))
+    }
+
+    fn mask(self) -> usize {
+        (self.0 >> 6 & 7) as usize
+    }
+
+    fn square(self) -> Bitboard {
+        1 << (self.0 & 63)
+    }
+
+    /// Whether the word changes a side's counts: it captures or promotes.
+    #[inline]
+    pub(super) fn counts(self) -> bool {
+        self.0 & Mark::COUNTS != 0
+    }
+
+    /// Changes the counts `now` as the word does; the side that moves, the
+    /// kind it takes of the other's, and the kind a pawn of its own becomes.
+    /// The words were checked when the stream was written, so a man taken was
+    /// there; damage must not make a count wrap.
+    #[inline]
+    pub(super) fn count(self, now: &mut Counts) -> (usize, Option<usize>, Option<usize>) {
+        let us = self.mask() & 1;
+        let kind = |flag: u32, at: u32| (self.0 & flag != 0).then_some((self.0 >> at & 7) as usize % COUNTED);
+        let (taken, becomes) = (kind(Mark::TAKES, 10), kind(Mark::BECOMES, 14));
+        if let Some(k) = taken {
+            now[1 - us][k] = now[1 - us][k].saturating_sub(1);
+        }
+        if let Some(k) = becomes {
+            now[us][Piece::Pawn.index()] = now[us][Piece::Pawn.index()].saturating_sub(1);
+            now[us][k] = now[us][k].saturating_add(1);
+        }
+        (us, taken, becomes)
     }
 }
 
@@ -268,9 +406,9 @@ impl Unbuilt {
 
 /// Builds the masks of the games of `stream` at `path`: written beside it as
 /// `<path>.partial`, then renamed, and opened. Each worker takes a block of
-/// [`BLOCK`] records at a time, replays their main lines from the stream and
-/// writes their rows; `progress` counts the records done, and `cancel` stops
-/// the build at its next block.
+/// [`BLOCK`] records at a time, follows their main lines through the stream's
+/// words and writes their rows; `progress` counts the records done, and
+/// `cancel` stops the build at its next block.
 pub fn build(stream: &Stream, path: &Path, progress: &Progress, cancel: &Cancel) -> Result<Masks, Unbuilt> {
     let io = |e: std::io::Error| Unbuilt::io("writing the masks", e);
     let header = stream.header;
@@ -294,7 +432,7 @@ pub fn build(stream: &Stream, path: &Path, progress: &Progress, cancel: &Cancel)
                 let record = stream.record(number).map_err(|_| SearchError::IndexDamaged)?;
                 let row = if record.entry.indexed() {
                     let start = record.start().map_err(|_| SearchError::IndexDamaged)?;
-                    Row::of_line(start, record.words()).map_err(|_| SearchError::IndexDamaged)?
+                    Row::of_line(start.as_ref(), record.words()).map_err(|_| SearchError::IndexDamaged)?
                 } else {
                     Row::default()
                 };
@@ -343,6 +481,7 @@ pub fn build(stream: &Stream, path: &Path, progress: &Progress, cancel: &Cancel)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::RandomGames;
 
     #[test]
     fn a_row_reads_back_as_written() {
@@ -358,5 +497,69 @@ mod tests {
         assert_eq!(Row::decode(&Row::default().encode()), Row::default());
         assert_eq!(row.range(Color::Black, Piece::Queen), (15, u8::MAX));
         assert_eq!(row.range(Color::White, Piece::King), (1, 1));
+    }
+
+    /// Following a line's words alone gives the row its boards give, each
+    /// position counted in full, at every length of the line: through captures
+    /// of every kind, en passant, castling on both sides and promotions to
+    /// every piece, from the standard start and from set-up ones, one a
+    /// promotion short of as many knights as a count holds, over many random
+    /// games.
+    #[test]
+    fn a_followed_row_is_the_boards() {
+        let starts = [
+            None,
+            Some("r3k2r/pppq1ppp/2n1bn2/3pp3/1b1PP3/2N1BN2/PPPQ1PPP/R3K2R w KQkq - 0 1"),
+            Some("r3k2r/1P4P1/8/8/8/8/1p4p1/R3K2R w KQkq - 0 1"),
+            Some("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1"),
+            Some("8/k5P1/8/8/8/8/NNNNNNN1/KNNNNNNN w - - 0 1"),
+        ];
+        // Plies, captures by the kind taken, en passant, castling to each
+        // side, and promotions by the kind a pawn becomes.
+        let (mut plies, mut taken, mut en_passant, mut castled, mut became) = (0, [0; 5], 0, [0; 2], [0; 5]);
+        let mut games = RandomGames::new();
+        for fen in starts {
+            let start = fen.map_or_else(Board::startpos, |f| Board::from_fen(f).unwrap());
+            for _ in 0..120 {
+                let (mut words, mut seen) = (Vec::new(), Row::of(&start));
+                for (mut board, mv, word) in games.game(&start, 160) {
+                    match movetable::decode(word).unwrap() {
+                        MoveWord::Castle { side, .. } => {
+                            castled[usize::from(side == movetable::CastleSide::Long)] += 1;
+                        }
+                        MoveWord::Normal { captured, promotion, .. } => {
+                            en_passant += u32::from(captured == Captured::EnPassant);
+                            if let Some((piece, _)) = board.piece_at(mv.to) {
+                                taken[piece.index()] += 1;
+                            }
+                            if let Some(piece) = promotion.map(Piece::from) {
+                                became[piece.index()] += 1;
+                            }
+                        }
+                        word => panic!("{word:?}"),
+                    }
+                    board.play_unchecked(mv);
+                    words.push(word);
+                    plies += 1;
+                    let now = Row::of(&board);
+                    for c in 0..2 {
+                        seen.pawns[c] |= now.pawns[c];
+                        seen.minors[c] |= now.minors[c];
+                        seen.majors[c] |= now.majors[c];
+                        for k in 0..COUNTED {
+                            seen.least[c][k] = seen.least[c][k].min(now.least[c][k]);
+                            seen.most[c][k] = seen.most[c][k].max(now.most[c][k]);
+                        }
+                    }
+                    let followed = Row::of_line(fen.map(|_| &start), words.iter().copied()).unwrap();
+                    assert_eq!(followed, seen, "{mv} at ply {} from {fen:?}", words.len());
+                }
+            }
+        }
+        let rare = [taken.as_slice(), &castled, &became[1..], &[en_passant]].concat();
+        assert!(plies > 20_000 && rare.iter().all(|&n| n > 5), "{plies} {rare:?}");
+        for word in [0, movetable::NULL_MOVE, FIRST_CASTLE_960, u16::MAX] {
+            assert!(Row::of_line(None, [word].into_iter()).is_err(), "{word:#x} names no move of standard chess");
+        }
     }
 }
