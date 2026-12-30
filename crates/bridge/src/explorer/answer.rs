@@ -131,7 +131,8 @@ fn narrowed(open: &Opened, loaded: &Loaded, board: &Board, q: &str) -> Result<(O
 /// that does not reach it is passed over. The parts: from the calling thread,
 /// taken as one of the shared workers, when one worker would take them all,
 /// else from at most half of them, each taking the games of
-/// [`WALK_WORDS_AT_ONCE`] words of the sets at a time.
+/// [`WALK_WORDS_AT_ONCE`] words of the sets at a time. It stops at its next
+/// game once `cancel` is, and is then `Busy`.
 pub(super) fn walk<K: Keep>(
     loaded: &Loaded,
     board: &Board,
@@ -146,6 +147,9 @@ pub(super) fn walk<K: Keep>(
         for word in words {
             let mut bits = selected.word(word) & games.map_or(!0, |g| g.word(word));
             while bits != 0 {
+                if cancel.is_cancelled() {
+                    return Err(Bad::Busy);
+                }
                 let game = (word * 64) as u32 + bits.trailing_zeros();
                 match loaded.stream.find(game, &target)? {
                     Some(hit) => keep.add(part, game, hit),

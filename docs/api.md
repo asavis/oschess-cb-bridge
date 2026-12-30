@@ -683,9 +683,13 @@ read from it, in about 2 ms.
 With `q`, the records it selects are kept as a set, which the explorer shares,
 so a list of the next position under the same `q` needs no pass over the
 database's headers (#422). When `q` selects at most one record in 32, one
-player's games for example, only those games are replayed, not every game that
-can reach the position. On 4,000,000 generated games a first window of a
-player's games in a position took 0.3-1.5 ms, and 3.4-13 ms before.
+player's games for example, and more than twelve games reach the position
+within its first 20 plies, those plies are not replayed for every game that can
+reach it: only the selected games are, from their start until they reach it.
+The games that may first reach it beyond ply 20 are still replayed, for
+`position.games`. On 4,000,000 generated games, once the set of a player's
+games was kept, a first window of them in a position took 0.3-2.4 ms, and
+3.4-13 ms before.
 
 #### Games of a fragment
 
@@ -1158,8 +1162,10 @@ With `q` the answer also acknowledges the search (#268):
     is built. The position's games among them are replayed from the index's
     move stream to their first visit, on at most half of the search workers.
     When `q` selects at most one record in 32, one player's games for example,
-    the position's games are not looked for first: each selected game is
-    replayed, and those that reach the position count (#422).
+    a position of more than twelve games within the tree's plies is not looked
+    for in every game first: each selected game is replayed, and those that
+    reach it count (#422). `filter.games` still counts every game, those that
+    first reach the position beyond the tree's plies by a replay.
     The latest 64 narrowed answers are kept, within the search memory, so a
     position asked for again with the same `q`, as when a user steps back
     through a game, is answered without a replay.

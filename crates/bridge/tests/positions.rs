@@ -917,6 +917,70 @@ fn a_superseded_request_is_not_answered_from_kept_results() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// So does one whose search is kept as a set (#422), whose few games one
+/// worker replays, or whose set is empty: nothing else would stop it.
+#[test]
+fn a_superseded_request_is_not_answered_from_a_kept_set() {
+    let games = games();
+    let db = database("positions-streams-set", &games);
+    let dir = index_dir("streams-set");
+    let path = db.dir().join("db.2cbh");
+    let bridge = TestBridge::in_dir(app_of([path.clone()]), &dir);
+    let (port, app) = (bridge.port, &bridge.app);
+    let id = id_of(&path);
+    let d4 = board_after("d2d4").fen();
+    answered(port, &list(&id, START, ""));
+    let indexes = app.catalog.get(&id).unwrap().open().unwrap().indexes;
+    // Game 12, a Queen's Gambit, alone; and no game.
+    for (rating, found) in [(fields_of(12).0, 1), (1801, 0)] {
+        let q = format!("whiteelo%3A{rating}");
+        // The explorer keeps the set, not the list's result.
+        let body = answered(port, &format!("/v1/databases/{id}/explorer?fen={}&q={q}", fen_param(&d4)));
+        assert_eq!(number(&body, "games"), found, "{body}");
+        let held = indexes.gate().hold(1);
+        let older = {
+            let path = list(&id, &d4, &format!("&stream=tab&q={q}"));
+            std::thread::spawn(move || get(port, &path))
+        };
+        assert!(held.arrived(1, WAIT_LIMIT));
+        let (status, body) = get(port, &format!("/v1/databases/{id}/games?stream=tab&q="));
+        assert_eq!(status, 200, "{body}");
+        drop(held);
+        let (status, body) = older.join().unwrap();
+        assert_eq!(status, 409, "{q}: {body}");
+        assert!(body.contains(r#""code":"superseded""#), "{body}");
+    }
+    drop(bridge);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A search longer than a query may be is read cut, and what it finds is kept
+/// as the search it was read as, never as the whole text (#422): neither the
+/// explorer nor a list of the same position or of another takes one for the
+/// other, whichever was asked first.
+#[test]
+fn a_query_cut_short_is_kept_as_it_is_read() {
+    let (_games, _db, bridge, id, dir) = served("cut");
+    let port = bridge.port;
+    let d4 = board_after("d2d4").fen();
+    // Read to its 1,024th character, the rating loses its last digit.
+    let cut = |rating: i64| format!("{}whiteelo%3A{rating}", "+".repeat(1024 - "whiteelo:180".len()));
+    let explorer = |q: &str| {
+        let body = answered(port, &format!("/v1/databases/{id}/explorer?fen={}&q={q}", fen_param(START)));
+        number(&body, "games")
+    };
+    let total = |fen: &str, q: &str| number(&answered(port, &list(&id, fen, &format!("&q={q}"))), "total");
+    // Games 12 and 13, Queen's Gambits, each found by its own rating alone.
+    let (one, other) = (fields_of(12).0, fields_of(13).0);
+    let whole = |rating: i64| format!("whiteelo%3A{rating}");
+    assert_eq!(total(START, &cut(one)), 0);
+    assert_eq!((total(START, &whole(one)), total(&d4, &whole(one)), explorer(&whole(one))), (1, 1, 1));
+    assert_eq!((explorer(&whole(other)), total(START, &whole(other))), (1, 1));
+    assert_eq!((total(START, &cut(other)), total(&d4, &cut(other)), explorer(&cut(other))), (0, 0, 0));
+    drop(bridge);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Where record `n`'s slot is in the move stream `bytes`: in its block, which
 /// the table at the file's end places.
 fn slot_at(bytes: &[u8], n: u32) -> usize {

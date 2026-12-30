@@ -38,9 +38,10 @@
 //!
 //! Narrowed by a search that selects few of the database's games, one player's
 //! for example, the position's games are found the other way round (#422):
-//! each selected game is replayed until it reaches the position, and nothing
-//! is scanned ([`few`]). How many games the position has before the search is
-//! then the count the explorer gives.
+//! each selected game is replayed until it reaches the position, in place of
+//! the scan ([`few`]). How many games the position has before the search is
+//! then the count the explorer gives, which replays the games that may reach
+//! it beyond the tree's plies.
 //!
 //! [`Departures::allows`]: super::stream::Departures::allows
 
@@ -94,13 +95,19 @@ const SCANNED_A_REPLAY: u64 = 32;
 /// so few that replaying each of them is less work than finding the games of
 /// the position (#422): the position's games within the tree's plies are then
 /// found by a scan of every game ([`scan`]). `None` when it holds more, and
-/// when finding them needs no scan.
+/// when finding them needs no scan. Counting them still replays the games that
+/// may reach the position beyond those plies, selected or not, as the
+/// explorer does. `Superseded` once `cancel` is.
 pub(super) fn few(
     loaded: &Loaded,
     board: &Board,
     selected: &Members,
     cancel: &Cancel,
 ) -> Result<Option<u64>, SearchError> {
+    // A set kept and a position the tree answers alone look at nothing else.
+    if cancel.is_cancelled() {
+        return Err(SearchError::Superseded);
+    }
     if selected.count().saturating_mul(SCANNED_A_REPLAY) > u64::from(loaded.records()) {
         return Ok(None);
     }

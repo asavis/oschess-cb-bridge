@@ -401,7 +401,7 @@ fn selected<S: Store>(
     position: Option<&dyn Position>,
     cancel: &Cancel,
 ) -> Result<(Selection, Sort, u64), SearchError> {
-    let q = q.unwrap_or("");
+    let q = query::read(q.unwrap_or(""));
     let query = query::parse(q).map_err(|u| SearchError::Unsupported(u.0))?;
     let sort = sort_param.or(query.sort).unwrap_or(Sort::DEFAULT);
     let heads = idx.heads();
@@ -412,7 +412,7 @@ fn selected<S: Store>(
             _ => (Selection::Numbers(idx.order(db, &ctl, sort)?), sort, 0),
         });
     }
-    let key = format!("{}|{}", sort.name(), q.trim());
+    let key = format!("{}|{q}", sort.name());
     let at = position.map(|p| p.key());
     let kept =
         lock(&idx.results).iter().find(|k| k.query == key && k.position == at).map(|k| (k.numbers.clone(), k.games));
@@ -434,7 +434,7 @@ fn selected<S: Store>(
                     let games = members.count();
                     (members, games)
                 }
-                false => games_among(position, &*set_of(db, idx, &ctl, &query, q.trim())?, cancel)?,
+                false => games_among(position, &*set_of(db, idx, &ctl, &query, q)?, cancel)?,
             };
             (members_in(db, idx, &ctl, &members, members.count(), sort)?, games)
         }
@@ -628,6 +628,7 @@ pub fn matching(db: &Base, idx: &Indexes, q: &str) -> Result<Option<Arc<Members>
 }
 
 fn matching_in<S: Store>(db: &S, idx: &Indexes, q: &str) -> Result<Option<Arc<Members>>, SearchError> {
+    let q = query::read(q);
     let query = query::parse(q).map_err(|u| SearchError::Unsupported(u.0))?;
     if query.terms.is_empty() {
         return Ok(None);
@@ -635,11 +636,11 @@ fn matching_in<S: Store>(db: &S, idx: &Indexes, q: &str) -> Result<Option<Arc<Me
     idx.gate.enter();
     let heads = idx.heads();
     let ctl = Control { cancel: &Cancel::never(), scanned: &idx.scanned, heads: heads.as_deref() };
-    set_of(db, idx, &ctl, &query, q.trim()).map(Some)
+    set_of(db, idx, &ctl, &query, q).map(Some)
 }
 
-/// The records `query`, whose text is `key`, selects: the set kept under that
-/// text, else found by one pass and kept with the latest [`KEPT_SETS`].
+/// The records `query` selects, whose text as read is `key`
+/// ([`query::read`]): the set kept under that text, else found by one pass and kept with the latest [`KEPT_SETS`].
 fn set_of<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -650,11 +651,7 @@ fn set_of<S: Store>(
     if let Some(set) = lock(&idx.sets).iter().find(|kept| kept.0 == key).map(|kept| kept.1.clone()) {
         return Ok(set);
     }
-    let set = Members::new(db.record_count() as usize + 1)?;
-    with_matcher(db, idx, ctl, query, |matcher| {
-        scan::scan(db, ctl, |_| Ok(()), &Marking(matcher, &set), |_| {}).map(drop)
-    })?;
-    let set = Arc::new(set);
+    let set = Arc::new(marked(db, idx, ctl, query)?);
     let mut sets = lock(&idx.sets);
     sets.push_back((key.to_string(), Arc::clone(&set)));
     while sets.len() > KEPT_SETS {
@@ -663,13 +660,23 @@ fn set_of<S: Store>(
     Ok(set)
 }
 
-/// Marks the records a query matches in a set.
-struct Marking<'m, 'a>(&'m scan::Matcher<'a>, &'m Members);
+/// The records `query` matches as a set, found by one pass: each worker marks
+/// those of its range, which it reads in number order, a word at a time.
+fn marked<S: Store>(db: &S, idx: &Indexes, ctl: &Control<'_>, query: &Query) -> Result<Members, SearchError> {
+    let set = Members::new(db.record_count() as usize + 1)?;
+    with_matcher(db, idx, ctl, query, |matcher| {
+        scan::scan(db, ctl, |_| Ok(Adding::to(&set)), &Marking(matcher), |_| {}).map(drop)
+    })?;
+    Ok(set)
+}
 
-impl scan::Visit<()> for Marking<'_, '_> {
-    fn visit(&self, _: &mut (), r: &impl Head) -> Result<(), SearchError> {
+/// Marks the records a query matches in a set.
+struct Marking<'m, 'a>(&'m scan::Matcher<'a>);
+
+impl<'s> scan::Visit<Adding<'s>> for Marking<'_, '_> {
+    fn visit(&self, marks: &mut Adding<'s>, r: &impl Head) -> Result<(), SearchError> {
         if self.0.matches(r) {
-            self.1.insert(r.id());
+            marks.add(r.id());
         }
         Ok(())
     }
@@ -719,21 +726,16 @@ fn search<S: Store>(
     query: &Query,
     sort: Sort,
 ) -> Result<Held<Vec<u32>>, SearchError> {
+    if sort.key != SortKey::Number {
+        let set = marked(db, idx, ctl, query)?;
+        return members_in(db, idx, ctl, &set, set.count(), sort);
+    }
     let found = Mutex::new(Hold::default());
     let parts = with_matcher(db, idx, ctl, query, |matcher| {
         scan::scan(db, ctl, |_| Ok((Vec::new(), Allowance::new(&found))), &Matching(matcher), |_| {})
     })?;
     let parts: Vec<Vec<u32>> = parts.into_iter().map(|(numbers, _)| numbers).collect();
     let matches: usize = parts.iter().map(Vec::len).sum();
-    if sort.key != SortKey::Number {
-        let set = Members::new(db.record_count() as usize + 1)?;
-        parts.iter().flatten().for_each(|&n| {
-            set.insert(n);
-        });
-        drop(parts);
-        drop(found);
-        return members_in(db, idx, ctl, &set, matches as u64, sort);
-    }
     let mut hold = Hold::reserve(matches * 4)?;
     let mut out: Vec<u32> = Vec::new();
     out.try_reserve_exact(matches).map_err(|_| Refused::Busy)?;
