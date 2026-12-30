@@ -1,8 +1,9 @@
 # Development
 
 How to run the bridge and its tools by hand, for work on this repository. The
-[README](../README.md) is for its users, [CLAUDE.md](../CLAUDE.md) has the rules
-for a change, and [api.md](api.md) specifies what the bridge serves.
+[README](../README.md) is for those who use the bridge or its reader,
+[CLAUDE.md](../CLAUDE.md) has the rules for a change, and [api.md](api.md)
+specifies what the bridge serves.
 
 ## Building
 
