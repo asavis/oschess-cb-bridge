@@ -155,16 +155,18 @@ The version 6 database above, 12.6 million games, in the bridge:
 
 | | Time |
 |---|---|
-| Read every game from disk and play its main line, 994 million moves | 6.2 s, 159 million moves a second |
-| Build the position index, that reading included, once after the database changes | 15 s |
+| Read the main lines of all games of standard chess from disk and play them, 994 million moves | 6.2 s, 159 million moves a second |
+| Build the position index, that pass included, once after the database changes | 15 s |
 | Show the opening tree of a position | 1.3 ms |
 | Find all games of a player | 27 ms |
 | Find a player's games in a position | 1.6 ms |
 | Find the 1.2 million games that reach a rook ending | 111 ms |
 
 Medians of three index builds and five rounds of searches, on Linux with an AMD
-Ryzen 9 9950X3D2 (16 cores, 32 threads) and an NVMe SSD. A search answers with
-the number of games found and the first 50 of them. Two things take longer the
+Ryzen 9 9950X3D2 (16 cores, 32 threads) and an NVMe SSD. The reading pass also
+writes the moves it played to disk, for the searches. It leaves out the 6,136
+games of Chess960, which the index does not hold. A search answers with the
+number of games found and the first 50 of them. Two things take longer the
 first time: a player's first position, 27 ms, and the first search by material
 after the index is built, one to three seconds. `cbtool profile` times your own
 database ([docs/development.md](docs/development.md#timing-the-bridge)).
