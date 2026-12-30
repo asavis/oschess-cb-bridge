@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cbformat::file::DbFile;
@@ -49,6 +49,24 @@ pub struct Heads {
     crcs: Vec<u32>,
     /// A block failed its CRC: passes read the database's own records again.
     broken: AtomicBool,
+    /// The rows of the records [`sampled`], once a search has asked for them.
+    sample: OnceLock<Vec<[u8; ROW]>>,
+}
+
+/// Records sampled to tell how many a search selects.
+const SAMPLE: u32 = 256;
+
+/// The numbers of the records sampled of a database of `records`: one from
+/// each of [`SAMPLE`] ranges, at a place that follows no pattern, as every
+/// other or every tenth record may be of a kind.
+pub fn sampled(records: u32) -> impl Iterator<Item = u32> {
+    let count = u64::from(records.min(SAMPLE));
+    (0..count).map(move |i| {
+        let start = |i: u64| i * u64::from(records) / count;
+        let mixed = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let place = (mixed ^ (mixed >> 32)) % (start(i + 1) - start(i));
+        (start(i) + place + 1) as u32
+    })
 }
 
 impl Heads {
@@ -84,6 +102,7 @@ impl Heads {
             records,
             crcs: table.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(),
             broken: AtomicBool::new(false),
+            sample: OnceLock::new(),
         })
     }
 
@@ -94,6 +113,20 @@ impl Heads {
     /// Whether passes read this file: no block has failed its CRC.
     pub fn usable(&self) -> bool {
         !self.broken.load(Ordering::Relaxed)
+    }
+
+    /// The records [`sampled`], as rows read once and not checked against the
+    /// blocks' CRCs: they tell how to look for games, never which.
+    pub fn sample(&self) -> impl Iterator<Item = Slim> + '_ {
+        let rows = self.sample.get_or_init(|| {
+            let row = |n: u32| {
+                let mut row = [0; ROW];
+                self.file.read_into(HEADER as u64 + u64::from(n - 1) * ROW as u64, &mut row).ok()?;
+                Some(row)
+            };
+            sampled(self.records).map(row).collect::<Option<_>>().unwrap_or_default()
+        });
+        sampled(self.records).zip(rows).map(|(n, row)| Slim::new(n, row))
     }
 
     /// The rows of block `block` into `buf`, their count; `None` when the

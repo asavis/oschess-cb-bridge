@@ -11,6 +11,7 @@ use bridge::search::heads::{self, BLOCK_ROWS, Built, Heads, ROWS_READ};
 use bridge::search::memory::Cancel;
 use bridge::search::workers;
 use bridge::search::{self, Indexes, NAME_FILES_READ, SearchError, Selection, SuggestField};
+use bridge::store::Head;
 use cbformat::codepage::CodePage;
 use cbformat::pgnfile;
 use cbformat::view::Base;
@@ -427,6 +428,40 @@ fn a_damaged_names_file_is_read_from_the_database_and_written_again() {
         fresh.set_heads(Arc::clone(&h));
         assert_eq!(answers(&db, &fresh), plain, "byte {at}: from the file written again");
         assert!(NAME_FILES_READ.load(Ordering::Relaxed) > before, "byte {at}: the file written again was read");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The records sampled to tell how many a search selects lie all over the
+/// database and follow no pattern: of those that return every few records,
+/// each kind is sampled about as often as it occurs (#422). The rows read for
+/// them are theirs.
+#[test]
+fn a_sample_of_the_records_follows_no_pattern() {
+    assert_eq!(heads::sampled(0).count(), 0);
+    for records in [1, 2, 255, 256, 257, 3000, 2_000_640, 4_000_000, 11_957_416, u32::MAX] {
+        let sample: Vec<u32> = heads::sampled(records).collect();
+        assert_eq!(sample.len() as u32, records.min(256), "{records}");
+        assert!(sample.is_sorted_by(|a, b| a < b), "{records}: one from each range");
+        assert!(sample[0] >= 1 && *sample.last().unwrap() <= records, "{records}: records of the database");
+        for every in (2..=12).filter(|_| records > 256 * 12) {
+            for kind in 0..every {
+                let share = sample.iter().filter(|&&n| n % every == kind).count() as u32 * every;
+                assert!((256 / 3..=256 * 3).contains(&share), "{records}: {share} for {kind} of every {every}");
+            }
+        }
+    }
+    let f = fixture_of("heads-sample", &many(700, &["text", "analysis", "deleted"]));
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let dir = scratch("sample");
+    let h = built(&db, &heads::path(&dir, ID));
+    let mut block = vec![0; BLOCK_ROWS as usize * 64];
+    let count = h.read_block(0, &mut block).unwrap();
+    let sample: Vec<_> = h.sample().collect();
+    assert_eq!((count, sample.len()), (db.record_count(), 256));
+    for (n, r) in heads::sampled(count).zip(&sample) {
+        let row = r.bytes().len();
+        assert!(r.id() == n && *r.bytes() == block[(n as usize - 1) * row..n as usize * row], "record {n}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

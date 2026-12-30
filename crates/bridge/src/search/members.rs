@@ -73,21 +73,13 @@ impl Members {
         }
     }
 
-    /// Takes out every number that `keep` does not hold for, asked in
-    /// ascending order; stops at its first error.
-    pub fn try_retain<E>(&mut self, mut keep: impl FnMut(u32) -> Result<bool, E>) -> Result<(), E> {
-        for (i, w) in self.words.iter_mut().enumerate() {
-            let w = w.get_mut();
-            let mut left = *w;
-            while left != 0 {
-                let bit = left.trailing_zeros();
-                if !keep((i * 64) as u32 + bit)? {
-                    *w &= !(1 << bit);
-                }
-                left &= left - 1;
-            }
-        }
-        Ok(())
+    /// Whether the set holds any of `numbers`, or a number in the word of one
+    /// of them.
+    pub fn any_near(&self, numbers: Range<u32>) -> bool {
+        let words = numbers.start as usize / 64..(numbers.end as usize).div_ceil(64);
+        self.words
+            .get(words.start..words.end.min(self.words.len()))
+            .is_some_and(|near| near.iter().any(|w| w.load(Ordering::Relaxed) != 0))
     }
 
     /// The bits of word `word` whose numbers are below the bound.

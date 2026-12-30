@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use bridge::search::memory::{Hold, budget, held};
+use bridge::search::memory::{Cancel, Hold, budget, held};
 use bridge::search::query::Sort;
 use bridge::search::workers::{taken, threads};
-use bridge::search::{self, BATCH_BYTES, Indexes, SearchError, Selection, SuggestField, Suggestion};
+use bridge::search::{self, BATCH_BYTES, Indexes, Members, Position, SearchError, Selection, SuggestField, Suggestion};
 use cbformat::fixture::{Builder, quiet};
 use cbformat::movetable::{Color, END_OF_LINE, MOVES, Piece};
 use cbformat::v2::HEADER_RECORD_SIZE;
@@ -19,6 +19,68 @@ fn the_search_budget() {
     retained_orders_are_evicted_and_a_full_budget_answers_busy();
     suggestion_copies_hold_their_bytes();
     concurrent_searches_share_the_workers_and_the_budget();
+    a_search_in_a_position_needs_no_room_for_more_than_it_answers();
+}
+
+/// A position of the games `games` of a database of `records`, whose finding
+/// takes `room` bytes besides their set.
+struct Found {
+    games: std::ops::RangeInclusive<u32>,
+    records: u32,
+    room: usize,
+    scans: bool,
+}
+impl Position for Found {
+    fn key(&self) -> u64 {
+        u64::from(*self.games.end())
+    }
+
+    fn scans(&self) -> Result<bool, SearchError> {
+        Ok(self.scans)
+    }
+
+    fn games(&self, _: &Cancel) -> Result<Members, SearchError> {
+        let _room = Hold::reserve(self.room)?;
+        let members = Members::new(self.records as usize + 1)?;
+        self.games.clone().for_each(|n| assert!(members.insert(n)));
+        Ok(members)
+    }
+}
+
+/// A search beside a position that no game reaches is answered wherever there
+/// is room for the position's set, and the set kept of a search gives way to
+/// finding the position's games (#422).
+#[allow(clippy::reversed_empty_ranges)]
+fn a_search_in_a_position_needs_no_room_for_more_than_it_answers() {
+    const RECORDS: u32 = 1_000_000;
+    const SET: usize = RECORDS as usize / 8;
+    let mut b = Builder::new();
+    let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
+    b.game(e4);
+    let f = b.write("budget-position");
+    let file = std::fs::OpenOptions::new().write(true).open(f.dir().join("db.2cbh")).unwrap();
+    file.set_len((u64::from(RECORDS) + 1) * 192).unwrap();
+    let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let idx = Indexes::shared();
+    let ask = |q: &str, position: &Found| {
+        search::select_position(&db, &idx, Some(q), None, None, position).map(|found| match found.0 {
+            Selection::Numbers(numbers) => (numbers.len(), found.2),
+            _ => panic!("a search selects numbers"),
+        })
+    };
+    let absent = Found { games: 1..=0, records: RECORDS, room: 0, scans: false };
+    let taken = Hold::reserve(budget() - held() - SET - 1024).unwrap();
+    assert_eq!(ask("moves:0..", &absent).unwrap(), (0, 0));
+    drop(taken);
+
+    // The set of the search is kept, and then there is no room to find the
+    // position's games beside it.
+    let one = |games, room| Found { games, records: RECORDS, room, scans: true };
+    assert_eq!(ask("moves:7", &one(1..=50, 0)).unwrap(), (0, 50));
+    let free = BATCH_BYTES + 3 * SET;
+    let taken = Hold::reserve(budget() - held() - free).unwrap();
+    assert_eq!(ask("moves:7", &one(1..=60, free - SET / 2)).unwrap(), (0, 60));
+    drop(taken);
 }
 
 /// Retained sort orders are evicted when a new one would not fit, and a

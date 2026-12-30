@@ -1,6 +1,7 @@
 //! Parallel passes over a database's header records, and the compiled search
 //! predicate they evaluate.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbformat::game::{ROUND_TEXT_BYTES, RecordKind, TimeControl, round_text};
@@ -36,9 +37,15 @@ pub struct Control<'a> {
 /// the rows of its heads file alike.
 pub trait Visit<T>: Sync {
     fn visit(&self, acc: &mut T, r: &impl Head) -> Result<(), SearchError>;
+
+    /// Whether a pass has to read the records `numbers`, a batch of them.
+    fn reads(&self, _numbers: Range<u32>) -> bool {
+        true
+    }
 }
 
-/// Visits every record, in parallel over contiguous ranges of numbers, on the
+/// Visits every record, but for the batches that `visit` needs no record of
+/// ([`Visit::reads`]), in parallel over contiguous ranges of numbers, on the
 /// workers [`workers::run`] grants. Each worker folds its range, in number
 /// order, into its own accumulator, made by `init` from the number of records
 /// it will visit and finished by `finish`; the accumulators come back in range
@@ -72,6 +79,10 @@ pub fn scan<S: Store, T: Send>(
                 return Err(SearchError::Superseded);
             }
             let batch = (last - next + 1).min(u64::from(CHUNK)) as usize;
+            if !visit.reads(next as u32..next as u32 + batch as u32) {
+                next += batch as u64;
+                continue;
+            }
             let read = visit_records(db, next as u32, batch, &mut buf, &mut acc, visit)?;
             if read == 0 {
                 break;
@@ -107,6 +118,9 @@ fn scan_heads<S: Store, T: Send>(
                 return Err(SearchError::Superseded);
             }
             let number = block * CHUNK + 1;
+            if !visit.reads(number..number.saturating_add(CHUNK)) {
+                continue;
+            }
             let read = match heads.read_block(block, &mut buf) {
                 Some(rows) => {
                     for i in 0..rows as usize {

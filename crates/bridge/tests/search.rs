@@ -3,7 +3,9 @@
 //! cannot drift apart.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use bridge::search::heads::{self, BLOCK_ROWS, Built};
 use bridge::search::memory::Cancel;
 use bridge::search::{self, Indexes, Members, Position, SearchError, Selection, SuggestField};
 use cbformat::fixture::{Builder, TempDb, quiet};
@@ -198,47 +200,62 @@ fn in_position(db: &Base, idx: &Indexes, q: &str, position: &Found<'_>) -> (Vec<
     (numbers.to_vec(), found.2)
 }
 
-/// The passes that a search beside a position takes over the records, and what
-/// it selects (#422): none for few games, tested one by one; one for each
-/// position of many, unless the search selects few games of the database by a
-/// single value in each term, whose set is kept from the first position that
-/// a scan would find; and none once a set is kept, by the explorer too.
+/// The records that a search beside a position reads, and what it selects
+/// (#422): the blocks that hold games of the position, but every record once
+/// for a search that selects few games of the database by a single value in
+/// each term, in a position whose games a scan would find. The set of such a
+/// search is kept, and none is read while a set is, the explorer's too.
 #[test]
-fn a_position_passes_over_the_records_only_where_it_must() {
+fn a_position_reads_only_the_records_it_must() {
+    const BLOCK: u32 = BLOCK_ROWS;
+    const ALL: u32 = 2 * BLOCK + 3000;
     let mut b = Builder::new();
     let e4 = b.moves(1, &[MOVES, quiet(Color::White, Piece::Pawn, "e2", "e4"), END_OF_LINE]);
-    for n in 1..=3000i16 {
-        put(b.game(e4), 0x8a, &(n % 100).to_le_bytes());
+    for n in 1..=ALL {
+        put(b.game(e4), 0x8a, &((n % 100) as i16).to_le_bytes());
     }
     b.lid(lid(&["x".to_string()], &[], &[]));
-    let f = b.write("search-position-passes");
+    let f = b.write("search-position-reads");
     let db = Base::open(f.dir().join("db.2cbh")).unwrap();
+    let Built::Ready(rows) = heads::build_base(&db, 1, &f.dir().join("rows"), &|| true).unwrap() else {
+        panic!("every record fits a row")
+    };
     let idx = Indexes::default();
-    // The passes that `q` takes among `count` records from `first` on, whose
-    // answer it checks.
-    let passes = |q: &str, matches: fn(u32) -> bool, (first, count): (u32, usize), scans: bool| {
+    idx.set_heads(Arc::new(rows));
+    // The records that `q` reads among `count` games from record `first` on,
+    // whose answer it checks.
+    let reads = |q: &str, matches: fn(u32) -> bool, (first, count): (u32, usize), scans: bool| {
         let before = idx.scanned();
         let games: Vec<u32> = (first..).take(count).collect();
         let (found, all) = in_position(&db, &idx, q, &Found { scans, ..Found::of(&games) });
         let want: Vec<u32> = games.iter().copied().filter(|&n| matches(n % 100)).collect();
         assert!(found == want && all == games.len() as u64, "{q}: {} of {all}, not {}", found.len(), want.len());
-        (idx.scanned() - before) as f64 / 3000.0
+        (idx.scanned() - before) as u32
     };
     let few = |moves| moves == 7;
-    assert_eq!(passes("moves:7", few, (1, 0), false), 0.0, "no games");
-    assert_eq!(passes("moves:7", few, (1, 1024), false), 0.0, "few games");
-    assert_eq!(passes("moves:7", few, (1, 1025), false), 1.0, "many games");
-    assert_eq!(passes("moves:7", few, (2, 1024), true), 1.0, "a scan to save");
-    assert_eq!(passes("moves:7", few, (3, 2898), true), 0.0, "the set kept");
-    assert_eq!(passes("moves:7", few, (4, 2897), false), 0.0, "the set kept");
+    assert_eq!(reads("moves:7", few, (1, 0), false), 0, "no games");
+    assert_eq!(reads("moves:7", few, (100, 1000), false), BLOCK, "games of one block");
+    assert_eq!(reads("moves:7", few, (BLOCK, 2), false), 2 * BLOCK, "of two");
+    assert_eq!(reads("moves:7", few, (ALL - 9, 10), false), 3000, "of the last");
+    assert_eq!(reads("moves:7", few, (2, 1000), true), ALL, "a scan to save");
+    assert_eq!(reads("moves:7", few, (3, 32_700), true), 0, "the set kept");
+    assert_eq!(reads("moves:7", few, (4, 1000), false), 0, "the set kept");
     let half = |moves| moves >= 50;
-    assert_eq!(passes("moves:50..", half, (1, 1024), true), 0.0, "few games of a broad search");
-    assert_eq!(passes("moves:50..", half, (1, 1025), true), 1.0, "many games of a broad search");
-    assert_eq!(passes("moves:50..", half, (2, 1025), true), 1.0, "whose set is not kept");
+    assert_eq!(reads("moves:50..", half, (1, 1000), true), BLOCK, "a broad search");
+    assert_eq!(reads("moves:50..", half, (2, 1000), true), BLOCK, "whose set is not kept");
     unbusy(|| search::matching(&db, &idx, "moves:50..")).unwrap();
-    assert_eq!(passes("moves:50..", half, (3, 1025), true), 0.0, "until the explorer keeps it");
+    assert_eq!(reads("moves:50..", half, (3, 1000), true), 0, "until the explorer keeps it");
     let two = |moves| moves == 8 || moves == 9;
-    assert_eq!(passes("moves:8,9", two, (1, 1024), true), 0.0, "two values in a term");
+    assert_eq!(reads("moves:8,9", two, (1, 1000), true), BLOCK, "two values in a term");
+    // Two of every five games, which a sample at a fixed step could all miss.
+    let fifths = |moves| moves % 5 >= 3;
+    let q = format!("moves:{}", (0..100).filter(|m| m % 5 >= 3).map(|m| m.to_string()).collect::<Vec<_>>().join(","));
+    assert_eq!(reads(&q, fifths, (1, 1000), true), BLOCK, "a kind that repeats");
+    // Without the rows, the database's own records are read, a batch each.
+    let plain = Indexes::default();
+    let (found, all) = in_position(&db, &plain, "moves:7", &Found::of(&[107, 108]));
+    assert_eq!((found.as_slice(), all), (&[107][..], 2));
+    assert!((1..=u64::from(BLOCK)).contains(&plain.scanned()), "{} records read", plain.scanned());
 }
 
 /// [`unbusy`] asks a call again while it answers `WorkersBusy`, returns the

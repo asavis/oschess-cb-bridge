@@ -23,6 +23,7 @@ pub use scan::BATCH_BYTES;
 pub use suggest::{SuggestField, Suggestion, suggest};
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -461,10 +462,6 @@ fn selected<S: Store>(
     Ok((Selection::Numbers(numbers), sort, games))
 }
 
-/// Games of a position up to which each is read and tested on its own, in
-/// less time than a pass over the database takes to come by it.
-const TESTED: u64 = 1024;
-
 /// The games of `position` that `query` matches, whose text as read is `key`,
 /// and how many the position has in all.
 ///
@@ -473,7 +470,11 @@ const TESTED: u64 = 1024;
 /// whose games a scan of every game finds, which the set then saves, here
 /// and in the next positions (#422). To make it takes a test of every record,
 /// which for a term of several values can cost more than the scan. Any other
-/// search is tested on the position's games alone.
+/// search is tested on the position's games alone, in a pass over the blocks
+/// of records that hold them.
+///
+/// A set only saves time: where the budget has no room for one beside the
+/// position's games, the search goes on without.
 fn games_among<S: Store>(
     db: &S,
     idx: &Indexes,
@@ -482,30 +483,29 @@ fn games_among<S: Store>(
     position: &dyn Position,
 ) -> Result<(Members, u64), SearchError> {
     if let Some(set) = idx.set(key) {
-        return games_in(&set, position, ctl.cancel);
+        match games_in(&set, position, ctl.cancel) {
+            Err(SearchError::Busy) => {}
+            done => return done,
+        }
     }
     let found = match position.scans()? {
         true => None,
-        false => Some(position.games(ctl.cancel)?),
+        false => match position.games(ctl.cancel)? {
+            none if none.count() == 0 => return Ok((none, 0)),
+            some => Some(some),
+        },
     };
-    if let Some(none) = found.as_ref().filter(|members| members.count() == 0) {
-        return Ok((Members::new(none.words())?, 0));
-    }
     let quick = query.terms.iter().all(|term| term.values.len() == 1);
     with_matcher(db, idx, ctl, query, |matcher| {
-        if found.is_none() && quick && selects_few(db, matcher)? {
-            return games_in(&*kept(db, idx, ctl, matcher, key)?, position, ctl.cancel);
+        if found.is_none() && quick && selects_few(db, ctl.heads, matcher)? {
+            match kept(db, idx, ctl, matcher, key).and_then(|set| games_in(&set, position, ctl.cancel)) {
+                Err(SearchError::Busy) => {}
+                done => return done,
+            }
         }
-        let mut members = found.map_or_else(|| position.games(ctl.cancel), Ok)?;
+        let members = found.map_or_else(|| position.games(ctl.cancel), Ok)?;
         let games = members.count();
-        if games > TESTED {
-            return Ok((marked(db, ctl, matcher, Some(&members))?, games));
-        }
-        members.try_retain(|n| match ctl.cancel.is_cancelled() {
-            true => Err(SearchError::Superseded),
-            false => Ok(matcher.matches(&db.record(n)?)),
-        })?;
-        Ok((members, games))
+        Ok((marked(db, ctl, matcher, Some(&members))?, games))
     })
 }
 
@@ -520,21 +520,27 @@ fn games_in(set: &Members, position: &dyn Position, cancel: &Cancel) -> Result<(
     Ok((members, games))
 }
 
-/// Records tested to tell how many a search selects.
-const SAMPLE: u32 = 256;
-
 /// Whether the search of `matcher` seems to select at most one record in 32,
-/// by a sample spread over the database: always the same records, whose
-/// headers are soon in the system's cache. Their distance is odd, as every
-/// other record may be of a kind. A wrong guess costs time alone.
-fn selects_few<S: Store>(db: &S, matcher: &scan::Matcher<'_>) -> Result<bool, SearchError> {
+/// by the sample of the database's records. A wrong guess costs time alone.
+fn selects_few<S: Store>(
+    db: &S,
+    heads: Option<&heads::Heads>,
+    matcher: &scan::Matcher<'_>,
+) -> Result<bool, SearchError> {
     let (mut tested, mut found) = (0, 0);
-    let step = (db.record_count() / SAMPLE) | 1;
-    for n in (1..=db.record_count()).step_by(step as usize) {
+    let mut count = |matches: bool| {
         tested += 1;
-        found += u32::from(matcher.matches(&db.record(n)?));
+        found += u32::from(matches);
+    };
+    match heads {
+        Some(heads) => heads.sample().for_each(|r| count(matcher.matches(&r))),
+        None => {
+            for n in heads::sampled(db.record_count()) {
+                count(matcher.matches(&db.record(n)?));
+            }
+        }
     }
-    Ok(found * 32 <= tested)
+    Ok(tested > 0 && found * 32 <= tested)
 }
 
 /// Numbers of a set or of a sort order that a worker passes at a time.
@@ -749,7 +755,7 @@ fn kept<S: Store>(
     Ok(set)
 }
 
-/// The records `matcher` matches, of those in `among` when given, as a set
+/// The records `matcher` matches as a set, of those in `among` when given,
 /// found by one pass: each worker marks those of its range, which it reads in
 /// number order, a word at a time.
 fn marked<S: Store>(
@@ -763,7 +769,8 @@ fn marked<S: Store>(
     Ok(set)
 }
 
-/// Marks the records a query matches in a set, of those in another when given.
+/// Marks the records a query matches in a set, of those in another when given:
+/// then only the blocks of records that hold some of these are read.
 struct Marking<'m, 'a>(&'m scan::Matcher<'a>, Option<&'m Members>);
 
 impl<'s> scan::Visit<Adding<'s>> for Marking<'_, '_> {
@@ -772,6 +779,10 @@ impl<'s> scan::Visit<Adding<'s>> for Marking<'_, '_> {
             marks.add(r.id());
         }
         Ok(())
+    }
+
+    fn reads(&self, numbers: Range<u32>) -> bool {
+        self.1.is_none_or(|among| among.any_near(numbers))
     }
 }
 
