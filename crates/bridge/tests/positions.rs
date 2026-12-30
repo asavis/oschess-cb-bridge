@@ -454,6 +454,104 @@ fn a_narrowed_answer_counts_the_games_a_replay_finds() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Games enough that a search selecting a few hundred of them is answered by
+/// looking at those alone (#422): the fixture's records, then nine thousand
+/// lines that crowd into the same openings. Every eighth comes to its line
+/// after twenty plies of knights out and back, so that it first reaches the
+/// others' positions beyond the tree's plies.
+fn crowd() -> Vec<Game> {
+    let mut x = 0x0c40_3d5e_ed11u64;
+    let mut games = games();
+    games.extend((0..9000).map(|n| {
+        let mut board = Board::startpos();
+        let mut ucis = String::new();
+        if n % 8 == 0 {
+            ucis = hops(5);
+        }
+        for _ in 0..24 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let moves = board.legal_moves();
+            // The second move one time in five, else the first; a mate ends it.
+            let Some(&mv) = moves.get(usize::from(x.is_multiple_of(5))).or(moves.first()) else { break };
+            ucis += &format!("{} ", bridge::explorer::uci(&board, mv));
+            board.play_checked(mv).unwrap();
+        }
+        Game::new(Kind::Game, None, &ucis)
+    }));
+    games
+}
+
+/// A search that selects few of the database's games is answered from those
+/// games alone (#422): narrowed by it, the explorer's answer and the list, in
+/// number order and in another, hold what a brute-force replay finds, and
+/// still say how many games the position has before the search. One search
+/// selects enough games for several workers, one few enough for one.
+#[test]
+fn a_search_of_few_games_is_answered_as_a_replay_answers() {
+    let games = crowd();
+    let db = database("positions-crowd", &games);
+    let dir = index_dir("crowd");
+    let (bridge, id) = TestBridge::database(&db, &dir);
+    let port = bridge.port;
+    answered(port, &list(&id, START, ""));
+    let reached = Reached::of(&games);
+    let searches: [Search; 2] = [
+        ("whiteelo:..1820", "whiteelo%3A..1820", |n| fields_of(n).0 <= 1820),
+        ("whiteelo:1806", "whiteelo%3A1806", |n| fields_of(n).0 == 1806),
+    ];
+    let (mut crowded, mut beyond) = (0, 0);
+    for (q, param, selected) in searches {
+        let of: Vec<u32> = (1..=games.len() as u32).filter(|&n| selected(n)).collect();
+        assert!(of.len() * 32 <= games.len(), "{q} selects {} of {}", of.len(), games.len());
+        assert_eq!(of.len() > 256, q == "whiteelo:..1820", "{q} selects {}", of.len());
+        let by_date = rows(&answered(port, &format!("/v1/databases/{id}/games?limit=500&sort=date&q={param}")));
+        assert_eq!(by_date.len(), of.len());
+        // The lines of two selected games, one straight and one after hops,
+        // and the positions of the fixture's own openings.
+        let line = |hopped: bool| {
+            let n = of.iter().find(|&&n| n > 57 && games[n as usize - 1].ucis.starts_with(&hops(5)) == hopped).unwrap();
+            games[*n as usize - 1].positions()
+        };
+        let mut boards: BTreeMap<u64, Board> = BTreeMap::new();
+        for board in line(false).into_iter().step_by(2).chain(line(true).into_iter().skip(20).step_by(3)) {
+            boards.insert(board.hash(), board);
+        }
+        for board in boards.values() {
+            let fen = board.fen();
+            let all = reached.games(board);
+            let want = Narrowed::of(&games, board, selected);
+            let body = at_once(port, &format!("/v1/databases/{id}/explorer?fen={}&q={param}", fen_param(&fen)));
+            assert!(body.contains(&format!(r#""filter":{{"q":"{q}","games":{}}}"#, all.len())), "{fen}: {body}");
+            let counts =
+                (number(&body, "games"), number(&body, "white"), number(&body, "draws"), number(&body, "black"));
+            assert_eq!(counts, (want.games, want.results[0], want.results[1], want.results[2]), "{q} in {fen}");
+            let moves: Vec<(String, u64)> =
+                objects(&body, "moves").iter().map(|m| (text(m, "uci").to_string(), number(m, "games"))).collect();
+            assert_eq!(moves, want.moves, "{q} in {fen}");
+            let top: Vec<u32> = objects(&body, "topGames").iter().map(|g| number(g, "number") as u32).collect();
+            assert_eq!(top, want.top, "{q} in {fen}");
+            let both = |order: &[u32]| order.iter().copied().filter(|n| all.contains(n)).collect::<Vec<_>>();
+            for (sort, want) in [("number", both(&of)), ("date", both(&by_date))] {
+                let body = at_once(port, &list(&id, &fen, &format!("&limit=500&sort={sort}&q={param}")));
+                assert_eq!(rows(&body), want, "{q} by {sort} in {fen}");
+                assert_eq!(number(&body, "total"), want.len() as u64, "{q} by {sort} in {fen}");
+                assert!(body.contains(&format!(r#""position":{{"fen":"{fen}","games":{}}}"#, all.len())), "{body}");
+            }
+            crowded += usize::from(all.len() > 12 && want.games > 0);
+            // A game after hops counts, though it comes beyond the tree's plies.
+            beyond += usize::from(both(&of).iter().any(|&n| {
+                let g = &games[n as usize - 1];
+                g.ucis.starts_with(&hops(5)) && g.board().hash() != board.hash()
+            }));
+        }
+    }
+    assert!(crowded > 10 && beyond > 10, "{crowded} crowded, {beyond} beyond");
+    drop(bridge);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The explorer's first answer starts the build of the database's heads file
 /// (#106) once its index is ready, so that a search that narrows a later
 /// answer reads the heads file instead of every record of the database.

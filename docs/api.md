@@ -242,7 +242,8 @@ read-only, and its pages are the operating system's file cache, which drops
 them when memory is short and reads them again when they are needed. The games
 of a position that a list is narrowed to (`fen`) are in the budget: one bit
 per record while they are found, and 4 bytes a game in the list kept for
-paging.
+paging. So are the records that a `q` beside a position selects: one bit per
+record, for the latest four searches.
 
 Passes over a database run on workers shared by all requests: the machine's
 cores, at most 16, or `OSCHESS_BRIDGE_THREADS`. A search takes the workers that
@@ -678,6 +679,13 @@ the index also checks those first plies against their CRCs, once: some 8 ms
 more for 12 million generated games on 16 threads. The result is kept with the
 latest searches, so the next windows of the same position, sort and `q` are
 read from it, in about 2 ms.
+
+With `q`, the records it selects are kept as a set, which the explorer shares,
+so a list of the next position under the same `q` needs no pass over the
+database's headers (#422). When `q` selects at most one record in 32, one
+player's games for example, only those games are replayed, not every game that
+can reach the position. On 4,000,000 generated games a first window of a
+player's games in a position took 0.3-1.5 ms, and 3.4-13 ms before.
 
 #### Games of a fragment
 
@@ -1149,6 +1157,9 @@ With `q` the answer also acknowledges the search (#268):
     answer starts once the index is ready, and every header record until it
     is built. The position's games among them are replayed from the index's
     move stream to their first visit, on at most half of the search workers.
+    When `q` selects at most one record in 32, one player's games for example,
+    the position's games are not looked for first: each selected game is
+    replayed, and those that reach the position count (#422).
     The latest 64 narrowed answers are kept, within the search memory, so a
     position asked for again with the same `q`, as when a user steps back
     through a game, is answered without a replay.

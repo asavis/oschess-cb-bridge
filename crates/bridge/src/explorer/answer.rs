@@ -26,6 +26,7 @@ use crate::store::{Head, Store, with_store};
 use super::file::Bad;
 use super::format::{Counts, NO_MOVE, Stats, TOP_GAMES, order_moves, rank_top, structure, unpack_move};
 use super::masks::Masks;
+use super::positions;
 use super::recent;
 use super::runs::Progress;
 use super::source::average_elo;
@@ -108,75 +109,85 @@ fn narrowed(open: &Opened, loaded: &Loaded, board: &Board, q: &str) -> Result<(O
         None => return Err(Narrowing::Search(SearchError::Bug("a search with terms selects a set"))),
     };
     let cancel = Cancel::never();
-    let games = super::positions::games(loaded, board, &cancel).map_err(Narrowing::Search)?;
-    let found = walk(loaded, board, &games, &selected, &cancel).map_err(Narrowing::Index)?;
+    let few = positions::few(loaded, board, &selected, &cancel).map_err(Narrowing::Search)?;
+    let (parts, games) = match few {
+        Some(games) => (walk(loaded, board, None, &selected, &cancel, &Counted), games),
+        None => {
+            let games = positions::games(loaded, board, &cancel).map_err(Narrowing::Search)?;
+            (walk(loaded, board, Some(&games), &selected, &cancel, &Counted), games.count())
+        }
+    };
+    let found = merged(parts.map_err(Narrowing::Index)?);
     let stats = found.filter(|f| f.counts.games > 0).map(Found::into_stats);
-    let games = games.count();
     recent::cache().put(key, Arc::new(recent::Narrowed { stats: stats.clone(), games }));
     Ok((stats, games))
 }
 
-/// The games of `board` in `games` that are in `selected`, each replayed to
-/// its first visit and counted there, as [`replay_with`] counts the games it
-/// finds: on the calling thread, taken as one of the shared workers, when one
-/// worker would take them all, else on at most half of them, each taking the
-/// games of [`WALK_WORDS_AT_ONCE`] words of the sets at a time. Each is a game
-/// of the position, so a game that does not reach it is damage, `Corrupt`.
-fn walk(
+/// The games of `selected` that reach `board`, each replayed to its first visit
+/// and kept by `keep` in the part of the worker that replayed it, as
+/// [`replay_with`] keeps the games it finds. With `games`, the games of the
+/// position, only those in both sets are replayed, and one that does not reach
+/// the position is damage, `Corrupt`; without, every selected game is, and one
+/// that does not reach it is passed over. The parts: from the calling thread,
+/// taken as one of the shared workers, when one worker would take them all,
+/// else from at most half of them, each taking the games of
+/// [`WALK_WORDS_AT_ONCE`] words of the sets at a time.
+pub(super) fn walk<K: Keep>(
     loaded: &Loaded,
     board: &Board,
-    games: &Members,
+    games: Option<&Members>,
     selected: &Members,
     cancel: &Cancel,
-) -> Result<Option<Found>, Bad> {
+    keep: &K,
+) -> Result<Vec<K::Part>, Bad> {
     let target = Target::of(board);
-    let count = |game: u32, found: &mut Found| -> Result<(), Bad> {
-        let hit = loaded.stream.find(game, &target)?.ok_or(Bad::Corrupt("a game of the position"))?;
-        Counted.add(found, game, hit);
-        Ok(())
-    };
-    // The games of words `words` that are selected, in number order.
-    let each = |words: std::ops::Range<usize>, found: &mut Found| -> Result<(), Bad> {
+    // The games of words `words` to look at, in number order.
+    let each = |words: std::ops::Range<usize>, part: &mut K::Part| -> Result<(), Bad> {
         for word in words {
-            let mut bits = games.word(word) & selected.word(word);
+            let mut bits = selected.word(word) & games.map_or(!0, |g| g.word(word));
             while bits != 0 {
-                count((word * 64) as u32 + bits.trailing_zeros(), found)?;
+                let game = (word * 64) as u32 + bits.trailing_zeros();
+                match loaded.stream.find(game, &target)? {
+                    Some(hit) => keep.add(part, game, hit),
+                    None if games.is_some() => return Err(Bad::Corrupt("a game of the position")),
+                    None => {}
+                }
                 bits &= bits - 1;
             }
         }
         Ok(())
     };
-    let words = games.words();
-    let all = games.count();
+    let words = selected.words();
+    let all = games.map_or(u64::MAX, Members::count).min(selected.count());
     if all <= DEEP_GAMES_PER_WORKER as u64 {
         let _worker = workers::one(cancel).map_err(|_| Bad::Busy)?;
-        let _memory = Hold::reserve(Found::BYTES).map_err(|_| Bad::Busy)?;
-        let mut found = Found::new().ok_or(Bad::Busy)?;
-        each(0..words, &mut found)?;
-        return Ok(Some(found));
+        let _memory = Hold::reserve(K::BYTES).map_err(|_| Bad::Busy)?;
+        let mut part = keep.part().ok_or(Bad::Busy)?;
+        each(0..words, &mut part)?;
+        return Ok(vec![part]);
     }
     let want = (all as usize).div_ceil(DEEP_GAMES_PER_WORKER).min((threads() / 2).max(1));
     let next = workers::Parts::new(words.div_ceil(WALK_WORDS_AT_ONCE));
-    let parts = workers::run(want, Found::BYTES, cancel, |w| {
-        let mut found = Found::new().ok_or(SearchError::Busy)?;
+    let parts = workers::run(want, K::BYTES, cancel, |w| {
+        let mut part = keep.part().ok_or(SearchError::Busy)?;
         while let Some(taken) = next.take(w, cancel)? {
             let start = taken * WALK_WORDS_AT_ONCE;
-            if let Err(damaged) = each(start..(start + WALK_WORDS_AT_ONCE).min(words), &mut found) {
+            if let Err(damaged) = each(start..(start + WALK_WORDS_AT_ONCE).min(words), &mut part) {
                 return Ok(Err(damaged));
             }
         }
-        Ok(Ok(found))
+        Ok(Ok(part))
     })
     .map_err(|_| Bad::Busy)?;
-    let mut all: Option<Found> = None;
-    for part in parts {
-        let part = part?;
-        match &mut all {
-            Some(all) => all.merge(&part),
-            None => all = Some(part),
-        }
-    }
-    Ok(all)
+    parts.into_iter().collect()
+}
+
+/// The parts of the workers as one; `None` of none.
+fn merged(parts: Vec<Found>) -> Option<Found> {
+    parts.into_iter().reduce(|mut all, part| {
+        all.merge(&part);
+        all
+    })
 }
 
 /// The position `fen` names; else its answer: `400` naming `fen` for a FEN
@@ -482,13 +493,7 @@ fn replay(
     beyond: bool,
     cancel: &Cancel,
 ) -> Result<Option<Found>, Bad> {
-    let mut all: Option<Found> = None;
-    for part in replay_with(loaded, board, target, beyond, cancel, &Counted)? {
-        match &mut all {
-            Some(all) => all.merge(&part),
-            None => all = Some(part),
-        }
-    }
+    let all = merged(replay_with(loaded, board, target, beyond, cancel, &Counted)?);
     Ok(all.filter(|all| all.counts.games > 0))
 }
 

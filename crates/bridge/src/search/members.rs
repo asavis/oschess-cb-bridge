@@ -66,6 +66,13 @@ impl Members {
         words.map(|(i, w)| u64::from(self.insert_bits(i, w.load(Ordering::Relaxed)))).sum()
     }
 
+    /// Takes out every number that `other` does not hold.
+    pub fn intersect(&mut self, other: &Members) {
+        for (i, w) in self.words.iter_mut().enumerate() {
+            *w.get_mut() &= other.word(i);
+        }
+    }
+
     /// The bits of word `word` whose numbers are below the bound.
     fn below(&self, word: usize) -> u64 {
         match self.len.saturating_sub(word.saturating_mul(64)) {
@@ -170,6 +177,14 @@ pub trait Position {
     /// The position's games among the database's records, found on the
     /// shared workers; `Superseded` once `cancel` is.
     fn games(&self, cancel: &Cancel) -> Result<Members, SearchError>;
+
+    /// The position's games among `selected`, and how many it has in all,
+    /// where looking at each selected game alone is less work than finding
+    /// all of the position's; `None` where it is not, and the caller finds
+    /// them all.
+    fn among(&self, _selected: &Members, _cancel: &Cancel) -> Result<Option<(Members, u64)>, SearchError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
